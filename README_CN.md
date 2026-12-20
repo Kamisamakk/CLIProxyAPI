@@ -1,6 +1,17 @@
-# CLI Proxy API
+# WorkBuddy Rust Bridge
 
-本分支的 [WorkBuddy Rust 独立桥接](workbuddy-rs/README_CN.md) 位于 `workbuddy-rs`，默认使用本机 8318 端口。[Go 稳定版](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next) 继续使用 8317。
+**1.0.0** · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [安装和使用](workbuddy-rs/README_CN.md) · [Go wb8](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next)
+
+WorkBuddy 使用本机 Chat Completions 接口连接 Codex。Rust 服务按对话和子代理隔离连接，验证父响应后增量回传工具结果，在交付前写入防重记录。
+
+1. 下载 Windows 压缩包，核对 SHA-256 后解压。
+2. 准备本机 CLIProxyAPI 配置及有效的 Codex 登录，启动 `workbuddy-rs.exe`。
+3. 将 WorkBuddy 的 GPT 接口设为 `http://127.0.0.1:8318/v1/chat/completions`，使用本地客户端密钥。
+
+固定使用默认服务档位，登录到期需用原认证工具手动续期。[Rust 源码](workbuddy-rs/)与[测试脚本](workbuddy-rs/bench/)位于专用目录。仓库根目录保留上游 Go 源码。
+
+<details>
+<summary>上游 CLIProxyAPI 说明</summary>
 
 [English](README.md) | 中文 | [日本語](README_JA.md)
 
@@ -377,3 +388,5 @@ QQ 群：1081218164
 或
 
 Telegram 群：https://t.me/CLIProxyAPI
+
+</details>

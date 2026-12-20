@@ -1,6 +1,6 @@
 # WorkBuddy 的 Codex 传输优化
 
-本分支 `codex/workbuddy-next` 合入了 [CLIProxyAPI v8.1.32](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.32)。需要保持原缓存键行为时，可选 [基于 v8.1.31 的连接复用版](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-h2)。两版都沿用 WorkBuddy 的 OpenAI Chat Completions 流式接口。
+[Go 稳定分支](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next) 合入了 [CLIProxyAPI v8.1.32](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.32)。需要保持原缓存键行为时，可选 [基于 v8.1.31 的连接复用版](https://github.com/Kamisamakk/CLIProxyAPI/tree/08aaa716a23145e7518c687ebb6f46081a443890)。两版都沿用 WorkBuddy 的 OpenAI Chat Completions 流式接口。
 
 ## wb8 的顺序和交付保障
 

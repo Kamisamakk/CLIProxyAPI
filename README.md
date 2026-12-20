@@ -1,6 +1,17 @@
-# CLI Proxy API
+# WorkBuddy Rust Bridge
 
-**WorkBuddy Rust branch.** The standalone [Rust bridge](workbuddy-rs/README_CN.md) listens on loopback port 8318. The [Go stable branch](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next) remains separate.
+**1.0.0** · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文安装说明](workbuddy-rs/README_CN.md) · [Go wb8](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next)
+
+A loopback Chat Completions bridge for WorkBuddy and Codex. The Rust service keeps a WebSocket per active conversation and agent, verifies the parent before sending an incremental request, and records tool handoffs before delivery.
+
+1. Download the Windows archive and verify its SHA-256 digest.
+2. Prepare a local CLIProxyAPI configuration and an authorized Codex login. Start `workbuddy-rs.exe`.
+3. Set the WorkBuddy GPT endpoint to `http://127.0.0.1:8318/v1/chat/completions` and use your local client key.
+
+Requests use the default service tier. Renew expired credentials with the original login tool. The [Rust source](workbuddy-rs/) and [test fixtures](workbuddy-rs/bench/) are maintained separately from the upstream Go source.
+
+<details>
+<summary>Original CLIProxyAPI documentation</summary>
 
 English | [中文](README_CN.md) | [日本語](README_JA.md)
 
@@ -378,3 +389,5 @@ A Rust port of CLIProxyAPI that reads the same `config.yaml` and auth files and 
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+</details>

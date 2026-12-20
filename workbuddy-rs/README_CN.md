@@ -1,8 +1,14 @@
-# WorkBuddy Rust 桥接 0.5.0
+# WorkBuddy Rust 桥接 1.0.0
 
-独立分支实验程序，默认只监听 `127.0.0.1:8318`。Go 稳定版在 8317 继续运行。本程序直接连接 Codex，不向 Go 版转发推理请求。根目录的 Go 服务代码保留，以下命令在 `workbuddy-rs` 目录执行。
+首个正式版本，默认只监听 `127.0.0.1:8318`。本程序直接连接 Codex，日常运行无需同时启动 Go 服务。[Go 稳定版](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next) 保留作兼容和回退。以下构建命令在 `workbuddy-rs` 目录执行。
 
 ## 快速启动
+
+Windows x64 可下载[正式版压缩包](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest)，核对 SHA-256 后解压。启动前准备本机 CLIProxyAPI 格式的配置和已获授权的 Codex 登录文件。双击 `workbuddy-rs.exe` 或在 PowerShell 运行它，保持进程运行即可。发行包不包含账号、密钥、认证文件或会话数据库。
+
+如果沿用已有的 WorkBuddy 配置，只把需要桥接的 GPT 模型地址改为 `http://127.0.0.1:8318/v1/chat/completions`，保留本机客户端密钥。工具尚在执行时不要切换入口。程序不会自动接管 Grok 等其他供应商，也不会刷新 OAuth 登录。到期后请用原认证工具手动续期，并确认授权目录内的登录文件已更新。
+
+## 从源码构建
 
 安装 Rust stable 和 Windows MSVC C++ 构建工具后运行以下命令。
 
@@ -13,7 +19,7 @@ cargo build --release --locked
 .\target\release\workbuddy-rs.exe
 ```
 
-将 WorkBuddy 单独的自定义模型连接指向 [本机 Chat Completions 端点](http://127.0.0.1:8318/v1/chat/completions)，沿用已配置的本机客户端密钥。OpenAI SDK 的 base URL 取 `http://127.0.0.1:8318/v1`。先通过 [健康检查](http://127.0.0.1:8318/healthz) 确认进程。不要在有未确认工具副作用的会话中途切换端口；两个进程的防重库不共享。
+OpenAI SDK 的 base URL 取 `http://127.0.0.1:8318/v1`。先通过 [健康检查](http://127.0.0.1:8318/healthz) 确认版本和默认服务档位。
 
 | 选项 | 行为 |
 |---|---|
