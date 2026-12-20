@@ -51,6 +51,11 @@ struct Item {
 }
 
 pub struct Events {
+    pub timing: Value,
+    pub created_seen: bool,
+    pub timing_frames: usize,
+    pub turn_state: Option<String>,
+    pub sent_state: bool,
     model: String,
     batch: bool,
     compact: bool,
@@ -132,6 +137,11 @@ impl Events {
 
     pub fn new(model: &str, batch: bool, allowed: HashSet<String>, previous: Option<&str>) -> Self {
         Self {
+            timing: Value::Null,
+            created_seen: false,
+            timing_frames: 0,
+            turn_state: None,
+            sent_state: false,
             model: model.into(),
             batch,
             compact: false,
@@ -168,6 +178,80 @@ impl Events {
         let event = parse(raw)?;
         let kind = event["type"].as_str().ok_or(INVALID)?;
         let mut step = Step::default();
+        if kind == "responsesapi.websocket_timing" {
+            if self.created_seen
+                && event["response_id"]
+                    .as_str()
+                    .is_none_or(|rid| rid == self.response_id)
+                && let Some(metrics) = event["timing_metrics"].as_object()
+            {
+                let mut observed = Map::new();
+                for (k, v) in metrics {
+                    if v.as_f64().is_some_and(|n| (0.0..9e15).contains(&n))
+                        && matches!(
+                            k.as_str(),
+                            "num_engine_calls"
+                                | "num_sampled_tokens_total"
+                                | "engine_total_prompt_tokens_total"
+                                | "client_tool_pause_total_ms"
+                                | "server_timing_total_ms"
+                                | "pre_inference_ms"
+                                | "engine_service_total_ms"
+                                | "engine_iapi_ttft_total_ms"
+                                | "engine_service_ttft_total_ms"
+                                | "engine_iapi_tbt_across_engine_calls_ms"
+                                | "engine_service_tbt_across_engine_calls_ms"
+                                | "responses_duration_excl_engine_and_client_tool_time_ms"
+                                | "websocket_output_text_delta_count"
+                                | "websocket_output_text_delta_tbt_ms"
+                                | "xapi_validation_time_s"
+                                | "total_turn_time_s"
+                        )
+                    {
+                        observed.insert(k.clone(), v.clone());
+                    }
+                }
+                if !observed.is_empty() {
+                    self.timing_frames += 1;
+                    self.timing = Value::Object(observed);
+                }
+            }
+            return Ok(step);
+        }
+        if kind == "response.metadata" {
+            // Metadata can precede response.created. It cannot start a response,
+            // release an item, or overwrite an already established route.
+            let rid = pair(
+                string(&event, "response_id")?,
+                string(&event["response"], "id")?,
+            )?;
+            if !rid.is_empty() && self.previous.as_deref() == Some(rid) {
+                return Err(ID);
+            }
+            if !rid.is_empty() {
+                bind(&mut self.response_id, rid)?;
+            }
+            if self.turn_state.is_none()
+                && (self.created_seen || self.previous.is_none() || !rid.is_empty())
+                && let Some(headers) = event["headers"].as_object()
+            {
+                let mut candidates = headers
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(crate::transport::TURN_STATE));
+                if let Some((_, v)) = candidates.next()
+                    && candidates.next().is_none()
+                {
+                    let value = v
+                        .as_str()
+                        .or_else(|| v.as_array().filter(|a| a.len() == 1)?.first()?.as_str());
+                    self.turn_state = value.and_then(crate::transport::checked_state);
+                }
+            }
+            return Ok(step);
+        }
+        if kind == "response.created" {
+            self.created_seen = true;
+        }
         if kind != "error" && !kind.starts_with("response.") {
             return Ok(step);
         }
@@ -782,6 +866,57 @@ mod tests {
         json!({"type":"function_call","call_id":"call_external","id":"fc_ext","name":WRAPPER,"arguments":args,"status":"completed"})
     }
 
+    #[test]
+    fn timing_is_optional_numeric_and_scoped_to_this_response() {
+        let mut e = stream(false);
+        let metrics = json!({"type":"responsesapi.websocket_timing","timing_metrics":{
+            "num_engine_calls":2,"server_timing_total_ms":101.5,"turn_id":"do-not-log",
+            "not_a_known_field_ms":19,"pre_inference_ms":"secret","client_tool_pause_total_ms":-1}});
+        assert!(consume(&mut e, metrics.clone()).chunks.is_empty());
+        assert_eq!(e.timing_frames, 0);
+        consume(
+            &mut e,
+            json!({"type":"response.created","response":{"id":"resp_a"}}),
+        );
+        let mut stale = metrics.clone();
+        stale["response_id"] = json!("resp_old");
+        consume(&mut e, stale);
+        assert_eq!(e.timing_frames, 0);
+        assert!(consume(&mut e, metrics).chunks.is_empty());
+        assert_eq!(e.timing_frames, 1);
+        assert_eq!(
+            e.timing,
+            json!({"num_engine_calls":2,"server_timing_total_ms":101.5})
+        );
+        let step = consume(&mut e, end(json!([normal("call_a", "{}")])));
+        assert!(step.done.is_some());
+        assert!(!format!("{:?}", step.chunks).contains("timing"));
+    }
+    #[test]
+    fn metadata_does_not_start_a_response_or_reassign_routing() {
+        let mut e = stream(false);
+        let state =
+            |s: &str| json!({"type":"response.metadata","headers":{"X-Codex-Turn-State":[s]}});
+        consume(&mut e, state("first"));
+        consume(
+            &mut e,
+            json!({"type":"response.created","response":{"id":"resp_a"}}),
+        );
+        consume(&mut e, state("replacement"));
+        assert_eq!(e.turn_state.as_deref(), Some("first"));
+        let s = consume(&mut e, end(json!([normal("call_a", "{}")])));
+        assert!(!format!("{s:?}").contains("first"));
+        let mut reused = Events::new("m", false, HashSet::new(), Some("resp_a"));
+        consume(&mut reused, state("too-early"));
+        assert!(reused.turn_state.is_none());
+        consume(
+            &mut reused,
+            json!({"type":"response.created","response":{"id":"resp_b"}}),
+        );
+        let mut old = state("stale");
+        old["response_id"] = json!("resp_a");
+        assert_eq!(reused.push(&old.to_string()).unwrap_err(), ID);
+    }
     #[test]
     fn text_and_reasoning_are_separate_and_not_duplicated() {
         let mut e = stream(false);

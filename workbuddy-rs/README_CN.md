@@ -1,4 +1,4 @@
-# WorkBuddy Rust 桥接 0.3.1
+# WorkBuddy Rust 桥接 0.4.0
 
 独立分支实验程序，默认只监听 `127.0.0.1:8318`。Go 稳定版在 8317 继续运行。本程序直接连接 Codex，不向 Go 版转发推理请求。根目录的 Go 服务代码保留，以下命令在 `workbuddy-rs` 目录执行。
 
@@ -35,9 +35,11 @@ cargo build --release --locked
 - WorkBuddy 继续使用 Chat Completions，支持文本流、非流式回复、图片输入、工具与推理摘要。支持的 Astra 函数组合使用 [Responses Lite](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/tests/suite/responses_lite.rs) 的 additional_tools，声明一次 JSON 批次。只接收名单内的函数，成批校验后按调用 ID 交付，结果可逆序返回。授权、业务参数校验和执行仍在 WorkBuddy。程序不执行模型给出的程序代码。
 - 默认 typed 模式用 `function_call_output` 的 `input_text` 块承载有序 JSON 数组。单个文本块和普通字符串均可增量回传。多模态输出、父响应丢失或历史改写后，完整重建时保留真实函数声明，并按原始调用顺序复位结果，不编造旧外层 ID。实验模式 compact 使用 functions 命名空间下的 wb_calls，输入只接受 JSON 二元组数组。它没有运行 JavaScript 的能力。
 - typed 模式的会话和轮次标识来自桥接自身，同一工具链沿用同一轮次，用户开始下个回合才换新轮次。保留 max 等调用方指定的推理档位、auto 摘要和 Lite 的 all_turns。增量请求只发送结果和父响应关联，不手动拼接摘要或重复回传加密推理。客户端流式显示、摘要和同批结果回传顺序的变化不再使合法父响应失效。
+- 参考 [Codex 的 WS 路由](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/client.rs#L1595-L1611)，握手携带当前模型及默认服务层级的 `x-codex-routing-hint`。空闲预连接按模型和凭据版本分配。只有上游握手或明确的 response.metadata 可以提供 `x-codex-turn-state`。它仅在内存中保留，只有同一条连接上经校验的工具续接可沿用。新用户轮次、重建、取消、身份变化和断线都不继承。Rust 不在后台发送额外模型请求。
 - 推荐每次逻辑提交使用唯一的 `Idempotency-Key`，原样重试时沿用它。回传工具结果是新提交，应换新键。也支持按顺序选用 `X-Conversation-Message-Id`、`X-Conversation-Request-Id`、`X-Request-Id`。这三种标识与消息历史摘要共同防重。只有相邻的同批结果按调用 ID 规范化。忽略未上送的助手推理摘要、JSON 外层排版和对象键序，保留参数数组顺序、正文与结果内容。升级后仍检查旧版相同请求的收据。
 - 在途重复与已交付重复分别返回 409 和错误码 `request_in_flight` 或 `tool_already_released`。工具批次通过终态校验并持久化 15 分钟摘要标记后才下发。重复请求不会清除原会话的父响应。交付状态不明时不自动重放。无稳定标识、换端口或超过防重窗口的重试没有此保障。桥接保护的是工具交付，外部系统仍需自行保证写操作幂等。
 - 日志区分 `dial=ready`（提前完成握手）、`joining`（等待同一次握手）、`cold`（现场建连）、`session`（同一会话）和 `fallback`（HTTP）。`handshake_ms` 包含隧道和握手，`wait_ms` 仅统计当前请求等连接的耗时。`release_us` 记录终态交付校验后的本机处理时间，工具批次包含收据提交。
+- 每个已验证的 WS 终态附一行 `timing`。时间从提交后开始，用单调时钟记录第一帧、response.created、首个正文、计时帧和终态。按[原生客户端的计时事件](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-api/src/endpoint/responses_websocket.rs#L1320-L1347)只提取白名单数值，未返回的字段保持缺失。计时不参与业务顺序判断，不等待额外帧。日志不写入服务端状态内容、鉴权头、提示、回复或工具参数。
 - 只支持现有 WorkBuddy 使用的 GPT 子集。服务层级固定 default，拒绝加速档和未实现的请求字段。授权之外不导入完整 Go 配置。没有多厂商路由、管理面板、自动登录、全量正文日志或 WebSocket 消息压缩。模型列表为本地支持列表，不代表账号一定有权使用每一项。
 
 ## 可复现实验
@@ -46,6 +48,7 @@ cargo build --release --locked
 
 ```powershell
 python -B workbuddy-rs/bench/bench_three.py --self-test
+python -B workbuddy-rs/bench/bench_three.py --rust-only --tools-only --native-timing --rust-pid <Rust进程号> --rust-port 8318 --control-pid <对照进程号> --control-port 8319 --seed 26122161 --groups 6 --rows 1800 --sample-ms 40
 python -B workbuddy-rs/bench/bench_three.py --rust-only --tools-only --rust-pid <Rust进程号> --rust-port 8318 --control-pid <旧版Rust进程号> --control-port 8319 --seed 26122107 --groups 6 --rows 1800 --sample-ms 40
 python -B workbuddy-rs/bench/bench_three.py --rust-only --tools-only --typed-return --rust-pid <Rust进程号> --rust-port 8318 --control-pid <旧版Rust进程号> --control-port 8319 --seed 26122127 --groups 3 --rows 1800 --sample-ms 40
 python -B workbuddy-rs/bench/bench_three.py --rust-only --rust-pid <Rust进程号> --rust-port 8318 --seed 26122091 --groups 4 --rows 1800 --sample-ms 40
@@ -56,13 +59,15 @@ python -B workbuddy-rs/bench/bench_three.py --rust-pid <Rust进程号> --go-pid 
 
 `after_tools_ms` 是最后一份工具参数到最终回复结束的耗时。`handoff_to_text_ms` 从客户端开始回传结果到正文首字计时。原生从最后一次动态工具 RPC 回应写出后计，桥接从发出结果 HTTP 请求前计。两者包含客户端与网络等待，不能解释成纯推理时间。`final_usage` 单列最后一轮的输入、缓存、输出与推理 token。
 
+使用 `--native-timing` 时，只有此次创建的 app-server 启用计时诊断。在内存中按线程和轮次关联，退出后输出匿名的 `native_timing` 及缺失或歧义计数。第二个测试块可使用 `--reverse-order --seed 26122173` 反转顺序。原生预热另计，取 scope=turn、timing_index=2 的 server_timing_total_ms 与第二次提交比较。不要把累计的 num_engine_calls 或 num_sampled_tokens_total 逐帧相加，也不要将第一帧的 server_timing_total_ms 从第二帧减去。服务端总时长与客户端计时的差包含网络和测量边界，client_tool_pause_total_ms 也包含客户端往返，不能作为独立耗时再相加。
+
 离线测试需要 Python 3.10+、websockets 14+、Go 1.26、已缓存的 Go 模块和本地 Codex CLI。请使用单独的 mock 输出目录，避免覆盖正式二进制。测试从仓库根目录执行。
 
 ```powershell
 cargo build --manifest-path workbuddy-rs/Cargo.toml --release --locked --features mock --target-dir workbuddy-rs/target/mock
 python -B workbuddy-rs/bench/trace_tools.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --rows 1800
 python -B workbuddy-rs/bench/trace_tools.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --rows 1800 --typed-return --rust-only
-python -B workbuddy-rs/bench/guard_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --expiry --reaper --dial
+python -B workbuddy-rs/bench/guard_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --expiry --reaper --dial --routing
 python -B workbuddy-rs/bench/soak_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --seconds 600 --sessions 12 --report-seconds 20
 python -B workbuddy-rs/bench/stress_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --sessions 4 --turns 10
 python -B workbuddy-rs/bench/stress_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --sessions 4 --turns 10 --payload-kib 1024

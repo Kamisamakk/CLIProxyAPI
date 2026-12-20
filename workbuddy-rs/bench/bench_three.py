@@ -13,6 +13,9 @@ conversation with two deterministic, client-dispatched lookups. CPU is kernel
 plus user time. Memory peaks are sampled. Native totals cover the dedicated
 Windows job. Each bridge is measured by its supplied process handle only, so
 other clients concurrently using that service will affect its measurements.
+With --native-timing the new app-server emits only WebSocket timing diagnostics.
+Anonymous native_timing records follow the summaries after stderr is drained.
+Engine counters are cumulative as reported by the server. Do not sum them.
 """
 
 import argparse
@@ -20,6 +23,7 @@ import contextlib
 import ctypes as ct
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -30,6 +34,7 @@ import tempfile
 import threading
 import time
 import uuid
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "test"))
@@ -196,9 +201,135 @@ class Window:
             self.metrics[name + "_increase_mib"] = round((peak - first[i]) / MIB, 3)
 
 
+class NativeTiming:
+    """Join diagnostics by ephemeral in-memory thread/turn tags, never by arrival time."""
+
+    target = "codex_api::responses_websocket_timing"
+    counts = ("num_engine_calls", "num_sampled_tokens_total", "engine_total_prompt_tokens_total",
+              "websocket_output_text_delta_count")
+    durations = ("server_timing_total_ms", "pre_inference_ms", "client_tool_pause_total_ms",
+                 "engine_service_total_ms", "engine_iapi_ttft_total_ms", "engine_service_ttft_total_ms",
+                 "engine_iapi_tbt_across_engine_calls_ms", "engine_service_tbt_across_engine_calls_ms",
+                 "responses_duration_excl_engine_and_client_tool_time_ms",
+                 "total_turn_time_s", "websocket_output_text_delta_tbt_ms", "xapi_validation_time_s")
+
+    def __init__(self):
+        self.salt = os.urandom(32)
+        self.frames = {}
+        self.samples = {}
+        self.first_case = {}
+        self.invalid = 0
+        self.reader = None
+        self.active = None
+
+    def tag(self, value):
+        if not isinstance(value, str) or not 0 < len(value) <= 256:
+            raise ValueError
+        return hashlib.blake2b(value.encode(), key=self.salt, digest_size=16).digest()
+
+    def register(self, thread, turn, sample):
+        thread_tag = self.tag(thread)
+        key = (thread_tag, self.tag(turn))
+        self.first_case.setdefault(thread_tag, sample)
+        # If an identifier is reused unexpectedly, discard ambiguous matches.
+        self.samples[key] = sample if key not in self.samples else None
+
+    def collect(self, line):
+        if self.target.encode() not in line:
+            return
+        event = json.loads(line)
+        if event.get("target") != self.target:
+            return
+        f = event["fields"]
+        if f.get("message") != "responses websocket timing" or f.get("model") != latency.MODEL:
+            return
+        warmup = f["warmup"]
+        if type(warmup) is not bool or type(f["connection_reused"]) is not bool:
+            raise ValueError
+        key = (self.tag(f["thread_id"]), None if warmup else self.tag(f["turn_id"]))
+        payload = json.loads(f["payload"])
+        if payload.get("type") != "responsesapi.websocket_timing":
+            return
+        fields = payload["timing_metrics"]
+        if not isinstance(fields, dict):
+            raise ValueError
+        stats = dict(warmup=warmup, connection_reused=f["connection_reused"],
+                     previous_response_present=bool(f.get("previous_response_id")))
+        for k in self.counts:
+            if type(fields.get(k)) is int and 0 <= fields[k] < 2**53:
+                stats[k] = fields[k]
+        for k in self.durations:
+            v = fields.get(k)
+            if type(v) in (int, float) and 0 <= v < 2**53 and math.isfinite(v):
+                stats[k] = round(v, 3)
+        self.frames.setdefault(key, []).append(stats)
+
+    def read(self, stream):
+        try:
+            for line in stream:
+                try:
+                    self.collect(line)
+                except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                    self.invalid += 1
+        except (OSError, ValueError):
+            self.invalid += 1
+
+    def publish(self):
+        if self.reader is not None:
+            self.reader.join(timeout=5)
+            if self.reader.is_alive():
+                emit(event="native_timing_status", status="stderr_unfinished")
+                return
+        missing = 0
+        for key, sample in self.samples.items():
+            if sample is None:
+                continue
+            labels = {k: sample[k] for k in ("group", "position", "case", "client")}
+            if self.first_case[key[0]] is sample:
+                for n, frame in enumerate(self.frames.pop((key[0], None), ()), 1):
+                    emit(event="native_timing", **labels, timing_index=n, scope="thread_warmup", **frame)
+            frames = self.frames.pop(key, ())
+            for n, frame in enumerate(frames, 1):
+                emit(event="native_timing", **labels, timing_index=n, scope="turn", **frame)
+            if not frames or len(frames) != sample.get("model_rounds"):
+                missing += 1
+                emit(event="native_timing_status", **labels, status="missing" if not frames else "count_mismatch",
+                     observed=len(frames), expected=sample.get("model_rounds"))
+        emit(event="native_timing_status", status="finished", malformed=self.invalid,
+             unmatched=sum(map(len, self.frames.values())), incomplete_samples=missing)
+        self.frames.clear()
+        self.first_case.clear()
+        self.samples.clear()
+
+    def spawn(self, *args, **kwargs):
+        # Only the dedicated Codex process gets this filter. Never inspect its
+        # other stderr or opt into request, protocol, body or handshake tracing.
+        env = kwargs["env"].copy()
+        env.pop("WB_BENCH_KEY", None)
+        env.pop("WB_BENCH_GO_KEY", None)
+        env.update(RUST_LOG=f"off,{self.target}=trace", LOG_FORMAT="json")
+        args = ([*args[0], "-c", "features.runtime_metrics=true"], *args[1:])
+        kwargs.update(env=env, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(*args, **kwargs)
+        self.reader = threading.Thread(target=self.read, args=(proc.stderr,), daemon=True)
+        self.reader.start()
+        return proc
+
+
 class Native(tools.NativeTools):
     tool_mode = False
     meter = None
+    diagnostics = None
+
+    def __enter__(self):
+        if self.diagnostics is None:
+            return super().__enter__()
+        # Reuse the test helper's command, session isolation and environment
+        # overrides. Replace only its module-local launcher during startup.
+        from types import SimpleNamespace
+        launcher = SimpleNamespace(**(vars(subprocess) | {"Popen": self.diagnostics.spawn}))
+        with patch.object(latency, "subprocess", launcher):
+            return super().__enter__()
 
     def _send(self, obj):
         super()._send(obj)
@@ -213,7 +344,10 @@ class Native(tools.NativeTools):
             self.meter = JobMeter(self.proc)
         if method == "thread/start" and not self.tool_mode:
             return latency.Native.rpc(self, method, params)
-        return super().rpc(method, params)
+        result = super().rpc(method, params)
+        if method == "turn/start" and self.diagnostics is not None and self.diagnostics.active is not None:
+            self.diagnostics.register(params["threadId"], result[0]["turn"]["id"], self.diagnostics.active)
+        return result
 
     def __exit__(self, *args):
         try:
@@ -221,6 +355,8 @@ class Native(tools.NativeTools):
         finally:
             if self.meter:
                 self.meter.close()
+            if self.diagnostics is not None:
+                self.diagnostics.publish()
 
     def _event(self, deadline):
         at, ev = super()._event(deadline)
@@ -408,6 +544,9 @@ def measure_group(client, meter, tasks, info, interval):
                     row.update(status="skipped", exact=False, reason="prerequisite_failed")
                 else:
                     window = Window(meter, interval)
+                    diagnostics = getattr(client, "diagnostics", None)
+                    if diagnostics is not None:
+                        diagnostics.active = row
                     try:
                         with window:
                             if is_tool:
@@ -421,6 +560,9 @@ def measure_group(client, meter, tasks, info, interval):
                         row.update(status="failed", exact=False, reason=safe_error(exc))
                         if isinstance(client, Chat):
                             client.conn.close()
+                    finally:
+                        if diagnostics is not None:
+                            diagnostics.active = None
                     row["resources"] = window.metrics
                 attempts.append(row)
                 emit(event="sample", **row)
@@ -471,6 +613,8 @@ def summarize(rows, names):
 def benchmark(clients, meters, args):
     interval = args.sample_ms / 1000
     names = tuple(name for name in (*CLIENTS, "control") if name in clients)
+    if getattr(args, "reverse_order", False):
+        names = names[::-1]
     for name in names:
         with Window(meters[name], interval) as idle:
             time.sleep(args.idle_seconds)
@@ -493,6 +637,44 @@ def benchmark(clients, meters, args):
 def self_test():
     """Exercise scheduling, history checks, failures and local counters offline."""
     import io
+    from types import SimpleNamespace
+
+    diag = NativeTiming()
+    def frame(thread, turn, warmup, value):
+        fields = dict(message="responses websocket timing", model=latency.MODEL, warmup=warmup,
+                      connection_reused=True, previous_response_id="private-parent",
+                      thread_id=thread, turn_id=turn, payload=json.dumps({
+                          "type": "responsesapi.websocket_timing",
+                          "timing_metrics": {"server_timing_total_ms": value, "num_engine_calls": 2,
+                                             "unknown": "private-text", "pre_inference_ms": "private-number"}}))
+        return json.dumps({"target": diag.target, "fields": fields}).encode() + b"\n"
+
+    # Simulate interleaved stderr, including an early frame, late frames,
+    # ambiguous or missing joins and content that must never reach JSONL.
+    payload = (frame("private-b", "private-1", False, 3) + frame("private-a", "", True, 1)
+               + frame("private-a", "private-2", False, 2) + frame("private-b", "private-1", False, 4)
+               + frame("private-a", "", False, 100) + frame("private-unknown", "private-1", False, 200))
+
+    def test_launch(*args, **kwargs):
+        assert kwargs["env"] == {"RUST_LOG": "off,codex_api::responses_websocket_timing=trace", "LOG_FORMAT": "json"}
+        assert kwargs["stderr"] == subprocess.PIPE
+        return SimpleNamespace(stderr=io.BytesIO(payload))
+
+    with patch.object(subprocess, "Popen", test_launch):
+        diag.spawn("synthetic", env={"WB_BENCH_KEY": "private-key", "WB_BENCH_GO_KEY": "private-key"})
+    for thread, turn, group, case, rounds in (("private-a", "private-1", 1, "text1", 1),
+                                               ("private-a", "private-2", 1, "text2", 1),
+                                               ("private-b", "private-1", 2, "tools", 2)):
+        diag.register(thread, turn, dict(group=group, position=1, client="native", case=case, model_rounds=rounds))
+    redacted = io.StringIO()
+    with contextlib.redirect_stdout(redacted):
+        diag.publish()
+    assert "private" not in redacted.getvalue()
+    records = [json.loads(line) for line in redacted.getvalue().splitlines()]
+    assert [(r["group"], r["case"], r["warmup"], r["server_timing_total_ms"]) for r in records
+            if r["event"] == "native_timing"] == [(1, "text1", True, 1), (1, "text2", False, 2),
+                                                   (2, "tools", False, 3), (2, "tools", False, 4)]
+    assert records[-1]["malformed"] == records[-1]["unmatched"] == records[-1]["incomplete_samples"] == 1
 
     class Mock:
         session = Chat.session
@@ -550,14 +732,18 @@ def self_test():
                 assert win.metrics["working_peak_mib"] > 0 and win.metrics["processes_peak"] >= 1
                 assert win.metrics["private_peak_mib"] > 0 and not win.metrics["sampling_errors"]
             child.stdin.close()
-    emit(event="self_test", status="ok", samples=len(data), windows_counters=os.name == "nt")
+    emit(event="self_test", status="ok", samples=len(data), windows_counters=os.name == "nt",
+         native_timing=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--go-pid", type=int)
     parser.add_argument("--rust-pid", type=int)
+    parser.add_argument("--reverse-order", action="store_true", help="reverse the rotation for a second matched block")
     parser.add_argument("--tools-only", action="store_true", help="only paired lookup tasks, no extra text turns")
+    parser.add_argument("--native-timing", action="store_true",
+                        help="collect anonymized server timing for native Codex only")
     parser.add_argument("--typed-return", action="store_true", help="send reordered single-part tool text to both Chat endpoints")
     parser.add_argument("--control-pid", type=int, help="optional separate stock Rust process")
     parser.add_argument("--control-port", type=int)
@@ -598,6 +784,7 @@ def main():
     emit(event="config", model=latency.MODEL, effort=latency.EFFORT, tier=latency.TIER,
          groups=args.groups, rows=args.rows, seed=args.seed, sample_ms=args.sample_ms,
          idle_seconds=args.idle_seconds, tools_only=args.tools_only, typed_return=args.typed_return,
+         native_timing=args.native_timing, reverse_order=args.reverse_order,
          scope="native job and supplied bridge processes")
     with contextlib.ExitStack() as stack:
         meters, clients = {}, {}
@@ -610,7 +797,10 @@ def main():
                 clients[name].key = os.environ.pop("WB_BENCH_GO_KEY")
             stack.callback(clients[name].conn.close)
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="three-client-probe-"))
-        clients["native"] = stack.enter_context(Native(directory, args.timeout))
+        native = Native(directory, args.timeout)
+        if args.native_timing:
+            native.diagnostics = NativeTiming()
+        clients["native"] = stack.enter_context(native)
         meters["native"] = clients["native"].meter
         rows = benchmark(clients, meters, args)
     return int(any(not r["exact"] or r["resources"]["sampling_errors"] for r in rows))

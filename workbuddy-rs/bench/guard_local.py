@@ -4,6 +4,7 @@ python -B bench/guard_local.py --rust-mock path/to/workbuddy-rs-020.exe
 Add --expiry to wait out the actual 55-second standby lifetime or --reaper
 to check the 15-second idle sweep after a duplicate tool request.
 Add --dial for a controlled delayed-upgrade comparison with preconnect on and off.
+Add --routing for model-specific upgrades and private tool-turn state checks.
 Only synthetic data, loopback sockets and a temporary receipt database are used.
 """
 
@@ -59,6 +60,8 @@ class Probe(local.Loopback):
         self.sockets = {}
         self.bound = {}
         self.observed = []
+        self.routing = {}
+        self.route_states = {}
 
     def handle(self, ws):
         header_names = {k.lower().replace("-", "_") for k in ws.request.headers}
@@ -67,6 +70,11 @@ class Probe(local.Loopback):
             self.sockets[ws] = n
             self.bound[n] = bool(header_names.intersection({
                 "session_id", "conversation_id", "x_session_id", "x_conversation_id"}))
+            if self.mode == "routing":
+                self.routing[n] = (ws.request.headers.get_all("x-codex-routing-hint"),
+                                   ws.request.headers.get_all("x-responsesapi-include-timing-metrics"),
+                                   "x_codex_turn_state" in header_names)
+                self.route_states[n] = secrets.token_hex(16)
         if n == 1:
             if self.mode == "closed":
                 ws.socket.shutdown(socket.SHUT_RDWR)
@@ -82,6 +90,8 @@ class Probe(local.Loopback):
         with self.lock:
             self.observed.append((self.sockets[ws], request))
             attempt = len(self.observed)
+        if self.mode == "routing":
+            return self.route_response(ws, request)
         if self.mode not in ("receipt", "reaper"):
             return super().respond(ws, request)
         if self.mode == "receipt" and attempt == 1:
@@ -106,6 +116,33 @@ class Probe(local.Loopback):
         response.update(status="completed", output=[item],
                         usage=dict(input_tokens=4, output_tokens=3, total_tokens=7))
         ws.send(json.dumps(dict(type="response.completed", sequence_number=2, response=response)))
+        return True
+
+    def route_response(self, ws, request):
+        with self.lock:
+            n = self.sockets[ws]
+            turn = sum(socket_id == n for socket_id, _ in self.observed)
+            state = self.route_states[n]
+        rid = f"resp_{n}_{turn}"
+        resp = dict(id=rid, model=request["model"], status="in_progress", output=[], service_tier="default")
+        if "previous_response_id" in request:
+            resp["previous_response_id"] = request["previous_response_id"]
+        ws.send(json.dumps(dict(type="response.created", sequence_number=0, response=resp)))
+        if turn == 1:
+            ws.send(json.dumps(dict(type="response.metadata", response_id=rid,
+                                    headers={"X-Codex-Turn-State": [state] if n == 1 else state})))
+            item = dict(type="function_call", name="lookup", arguments="{}",
+                        call_id=f"call_{n}", id=f"fc_{n}", status="completed")
+        else:
+            item = dict(type="message", role="assistant", id=f"msg_{n}_{turn}", status="completed",
+                        content=[dict(type="output_text", text="ack")])
+        ws.send(json.dumps(dict(type="response.output_item.done", sequence_number=1,
+                                output_index=0, item=item)))
+        ws.send(json.dumps(dict(type="responsesapi.websocket_timing", response_id=rid,
+                                timing_metrics={"pre_inference_ms": 2, "num_engine_calls": 1})))
+        resp.update(status="completed", output=[item],
+                    usage=dict(input_tokens=4, output_tokens=3, total_tokens=7))
+        ws.send(json.dumps(dict(type="response.completed", sequence_number=2, response=resp)))
         return True
 
     def order(self):
@@ -301,6 +338,56 @@ def reaper(client, mock):
     check(continued, "live_parent_lost_after_409")
 
 
+def routing(client, mock):
+    # Interleave three live parents, including two using the same model, so a
+    # global, per-account or per-model state slot fails.
+    sessions = []
+    for i, model in enumerate((local.MODEL, "gpt-6.2-astra", local.MODEL)):
+        request = json.loads(body(marker(10 + i), tool=True))
+        request["model"] = model
+        lane, message = str(uuid.uuid4()), str(uuid.uuid4())
+        status, result = client.tool_turn(request, lane, message)
+        check(status == 200 and result["choices"][0]["finish_reason"] == "tool_calls",
+              "routing_initial_tool")
+        sock, wire = mock.observed[-1]
+        if i == 0:
+            check(sock == 1 and not mock.bound[sock], "routing_unbound_standby")
+        else:
+            check(all(sock != prior[0] for prior in sessions), "routing_socket_reassigned")
+        hints, timing, has_state = mock.routing[sock]
+        check(hints == [f"model={model};tier=default"] and timing == ["true"] and not has_state,
+              "routing_handshake")
+        check("x-codex-turn-state" not in wire.get("client_metadata", {})
+              and not wire.get("previous_response_id"), "routing_new_session")
+        check(mock.route_states[sock] not in json.dumps(result), "routing_state_exposed")
+        call = result["choices"][0]["message"]
+        request["messages"].extend([call, {"role": "tool", "tool_call_id": call["tool_calls"][0]["id"],
+                                          "content": "answer"}])
+        sessions.append((sock, lane, message, request))
+
+    for i, (sock, lane, message, request) in enumerate(sessions):
+        status, result = client.tool_turn(request, lane, message)
+        check(status == 200 and result["choices"][0]["message"]["content"] == "ack",
+              "routing_tool_reply")
+        returned_socket, wire = mock.observed[-1]
+        check(returned_socket == sock and wire.get("previous_response_id") == f"resp_{sock}_1"
+              and len(wire["input"]) == 1 and wire["input"][0].get("call_id") == f"call_{sock}"
+              and wire.get("client_metadata", {}).get("x-codex-turn-state") == mock.route_states[sock],
+              "routing_wrong_tool_state")
+        check(mock.route_states[sock] not in json.dumps(result), "routing_state_exposed")
+        request["messages"].extend([result["choices"][0]["message"],
+                                    {"role": "user", "content": marker(10 + i, 1)}])
+        status, result = client.tool_turn(request, lane, str(uuid.uuid4()))
+        returned_socket, wire = mock.observed[-1]
+        check(status == 200 and result["choices"][0]["message"]["content"] == "ack"
+              and returned_socket == sock and wire.get("previous_response_id") == f"resp_{sock}_2"
+              and "x-codex-turn-state" not in wire.get("client_metadata", {}), "routing_state_retained")
+    check(len(mock.observed) == 3 * len(sessions), "routing_replayed")
+    local.emit("routing", passed=True, sessions=len(sessions), creates=len(mock.observed), unbound_standby=True,
+               model_hint=True, timing_requested=True, isolated_tool_states=True,
+               new_user_state_cleared=True)
+
+
 def dial_test(binary, tmp, key):
     # Delay the HTTP upgrade only. Time the application request separately
     # and require exactly one create, even if the caller joins a pending dial.
@@ -336,6 +423,9 @@ def run(args):
         with fixture(binary, tmp, key, "order") as (client, mock):
             ordering(client, mock)
         receipts(binary, tmp, key)
+        if args.routing:
+            with fixture(binary, tmp, key, "routing") as (client, mock):
+                routing(client, mock)
         if args.dial:
             dial_test(binary, tmp, key)
         if args.reaper:
@@ -357,6 +447,7 @@ if __name__ == "__main__":
     parser.add_argument("--expiry", action="store_true", help="include a 56-second standby expiry test")
     parser.add_argument("--reaper", action="store_true", help="test a live parent across an idle sweep")
     parser.add_argument("--dial", action="store_true", help="compare delayed upgrades with and without preconnect")
+    parser.add_argument("--routing", action="store_true", help="check routing headers and tool-turn isolation")
     try:
         run(parser.parse_args())
     except Exception as exc:

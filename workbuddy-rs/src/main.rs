@@ -77,7 +77,7 @@ async fn models(State(app): State<Shared>, h: HeaderMap) -> Response {
         return failure("unauthorized");
     }
     if let Ok(accounts) = app.accounts().await {
-        app.standby.fill(&app.config, &accounts[0]);
+        app.standby.fill(&app.config, &accounts[0], MODELS[0]);
     }
     let data = MODELS
         .iter()
@@ -272,7 +272,7 @@ impl Turn {
             let previous = plan.wire["previous_response_id"]
                 .as_str()
                 .map(str::to_owned);
-            let events = Events::new(
+            let mut events = Events::new(
                 &self.model,
                 plan.batch,
                 plan.allowed.clone(),
@@ -282,7 +282,12 @@ impl Turn {
             let mut dial = "session";
             let waiting = Instant::now();
             if socket.is_none() {
-                match self.app.standby.checkout(cfg, &a, &cache).await {
+                match self
+                    .app
+                    .standby
+                    .checkout(cfg, &a, &cache, &self.model)
+                    .await
+                {
                     Ok((s, mode)) => {
                         socket = Some(s);
                         dial = mode;
@@ -295,10 +300,23 @@ impl Turn {
                 }
             }
             let wait_ms = waiting.elapsed().as_millis();
-            let wire = plan.wire.take();
-            let (upstream, bytes, kind) = if let Some(socket) = socket {
+            let mut wire = plan.wire.take();
+            let (upstream, bytes, kind) = if let Some(mut socket) = socket {
+                let state = socket.turn_state.take();
+                if (!reused || (plan.mode == "tool_delta" && previous.is_some()))
+                    && let Some(value) = state
+                {
+                    wire["client_metadata"][transport::TURN_STATE] = Value::String(value.clone());
+                    events.turn_state = Some(value);
+                    events.sent_state = true;
+                }
+                if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                {
+                    wire["client_metadata"]["x-codex-ws-stream-request-start-ms"] =
+                        json!(now.as_millis().to_string());
+                }
                 let (upstream, len) = Upstream::send(socket, &wire).await?;
-                self.app.standby.fill(cfg, &a);
+                self.app.standby.fill(cfg, &a, &self.model);
                 (upstream, len, "ws")
             } else {
                 history = History::default();
@@ -340,6 +358,8 @@ impl Turn {
                     self.req = Value::Null;
                 }
                 let submitted = self.started.elapsed().as_millis();
+                let sent_at=Instant::now();
+                let (mut first_frame,mut created_ms,mut text_ms,mut timing_ms)=(None,None,None,None);
                 let mut first = None;
                 let period=Duration::from_secs(15);
                 let mut pulse = tokio::time::interval_at(tokio::time::Instant::now()+period,period);
@@ -363,6 +383,8 @@ impl Turn {
                             }
                         }
                     };
+                    let arrival=sent_at.elapsed().as_micros() as f64/1000.;
+                    first_frame.get_or_insert(arrival);
                     if let Some(parent) = &a.previous && raw.contains("previous_response_id") {
                         let frame = serde_json::from_str::<Value>(&raw).ok();
                         if frame.as_ref().and_then(|v| v["response"]["previous_response_id"].as_str())
@@ -378,6 +400,9 @@ impl Turn {
                         }
                         Err(e) => { yield Err(e); return; }
                     };
+                    if a.events.created_seen {created_ms.get_or_insert(arrival);}
+                    if !a.events.timing.is_null() {timing_ms.get_or_insert(arrival);}
+                    if text_ms.is_none() && step.chunks.iter().any(|c| c["choices"][0]["delta"]["content"].as_str().is_some_and(|s|!s.is_empty())){text_ms=Some(arrival);}
                     if !step.chunks.is_empty() {
                         self.req = Value::Null;
                         exposed = true;
@@ -425,7 +450,11 @@ impl Turn {
                             step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["prompt_tokens_details"]["cached_tokens"]),
                             step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["completion_tokens"]),
                             step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["completion_tokens_details"]["reasoning_tokens"]));
-                        if self.id.persistent && let Upstream::Ws(socket) = a.upstream {
+                        if a.kind=="ws" {
+                            eprintln!("timing {}",json!({"mode":a.plan.mode,"first_frame_ms":first_frame,"created_ms":created_ms,"text_ms":text_ms,"timing_ms":timing_ms,"terminal_ms":arrival,"metrics":a.events.timing,"timing_frames":a.events.timing_frames,"state_seen":a.events.turn_state.is_some(),"state_sent":a.events.sent_state}));
+                        }
+                        if self.id.persistent && let Upstream::Ws(mut socket) = a.upstream {
+                            if tools>0 {socket.turn_state=a.events.turn_state.take();}
                             a.history.commit(a.plan, &end.response_id, &end.assistant, end.outer_id.as_deref());
                             self.session.link = Some(Link {
                                 socket: *socket, history: a.history, last_id: end.response_id, route: a.route
@@ -472,7 +501,7 @@ async fn start() -> Result<(), &'static str> {
         sessions: Sessions::default(),
         admission: Arc::new(Semaphore::new(128 << 20)),
     });
-    app.standby.fill(&app.config, &accounts[0]);
+    app.standby.fill(&app.config, &accounts[0], MODELS[0]);
     let weak = Arc::downgrade(&app);
     tokio::spawn(async move {
         loop {

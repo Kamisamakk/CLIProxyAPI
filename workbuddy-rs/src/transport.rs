@@ -22,7 +22,24 @@ use tokio_tungstenite::{
     },
 };
 
-pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+// Routing state has exactly the lifetime of one verified tool chain.
+// A used socket never returns to Standby, even if no content was received.
+pub struct Socket {
+    inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    pub turn_state: Option<String>,
+}
+
+pub const TURN_STATE: &str = "x-codex-turn-state";
+pub fn checked_state(s: &str) -> Option<String> {
+    (!s.is_empty() && s.len() <= 8192 && s.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+        .then(|| s.to_owned())
+}
+fn route_hint(model: &str) -> Result<HeaderValue, Setup> {
+    if !crate::config::MODELS.contains(&model) {
+        return Err(Setup::Unavailable);
+    }
+    HeaderValue::from_str(&format!("model={model};tier=default")).map_err(|_| Setup::Unavailable)
+}
 pub const LIMIT: usize = 64 * 1024 * 1024;
 #[cfg(not(feature = "mock"))]
 const DEST: &str = "chatgpt.com:443";
@@ -76,7 +93,12 @@ fn headers(account: &Account, cache: Option<&str>) -> Result<HeaderMap, Setup> {
     Ok(h)
 }
 
-async fn dial(config: &Config, account: &Account, cache: Option<&str>) -> Result<Socket, Setup> {
+async fn dial(
+    config: &Config,
+    account: &Account,
+    cache: Option<&str>,
+    model: &str,
+) -> Result<Socket, Setup> {
     let start = Instant::now();
     #[cfg(feature = "mock")]
     let (url, target) = (
@@ -113,6 +135,12 @@ async fn dial(config: &Config, account: &Account, cache: Option<&str>) -> Result
     let tunnel_ms = start.elapsed().as_millis();
     let mut req = url.into_client_request().map_err(|_| Setup::Unavailable)?;
     req.headers_mut().extend(headers(account, cache)?);
+    req.headers_mut()
+        .insert("x-codex-routing-hint", route_hint(model)?);
+    req.headers_mut().insert(
+        "x-responsesapi-include-timing-metrics",
+        HeaderValue::from_static("true"),
+    );
     req.headers_mut().insert(
         "openai-beta",
         HeaderValue::from_static("responses_websockets=2026-02-06"),
@@ -132,27 +160,41 @@ async fn dial(config: &Config, account: &Account, cache: Option<&str>) -> Result
     } else {
         None
     };
-    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(req, stream, Some(cfg), tls)
-        .await
-        .map_err(|e| match e {
-            tungstenite::Error::Http(r) => match r.status().as_u16() {
-                401 => Setup::Auth,
-                400 | 404 | 405 | 426 | 501 | 502 | 503 | 504 => Setup::Http,
+    let (ws, response) =
+        tokio_tungstenite::client_async_tls_with_config(req, stream, Some(cfg), tls)
+            .await
+            .map_err(|e| match e {
+                tungstenite::Error::Http(r) => match r.status().as_u16() {
+                    401 => Setup::Auth,
+                    400 | 404 | 405 | 426 | 501 | 502 | 503 | 504 => Setup::Http,
+                    _ => Setup::Unavailable,
+                },
+                tungstenite::Error::Io(_) => Setup::Http,
                 _ => Setup::Unavailable,
-            },
-            tungstenite::Error::Io(_) => Setup::Http,
-            _ => Setup::Unavailable,
-        })?;
+            })?;
     eprintln!(
         "dial standby={} tunnel_ms={} handshake_ms={}",
         cache.is_none(),
         tunnel_ms,
         start.elapsed().as_millis()
     );
-    Ok(ws)
+    let turn_state = response
+        .headers()
+        .get(TURN_STATE)
+        .and_then(|h| h.to_str().ok())
+        .and_then(checked_state);
+    Ok(Socket {
+        inner: ws,
+        turn_state,
+    })
 }
-async fn connect(config: &Config, a: &Account, key: Option<&str>) -> Result<Socket, Setup> {
-    tokio::time::timeout(Duration::from_secs(25), dial(config, a, key))
+async fn connect(
+    config: &Config,
+    a: &Account,
+    key: Option<&str>,
+    model: &str,
+) -> Result<Socket, Setup> {
+    tokio::time::timeout(Duration::from_secs(25), dial(config, a, key, model))
         .await
         .unwrap_or(Err(Setup::Http))
 }
@@ -162,6 +204,7 @@ async fn connect(config: &Config, a: &Account, key: Option<&str>) -> Result<Sock
 // available to the dialer. Only the owning Session can reuse a used socket.
 struct Pending {
     scope: crate::config::Hash,
+    model: String,
     born: Instant,
     task: tokio::task::JoinHandle<Result<Socket, Setup>>,
 }
@@ -197,31 +240,31 @@ impl Standby {
             idle.slot = None;
         }
     }
-    pub fn fill(&self, cfg: &std::sync::Arc<Config>, account: &Account) {
+    pub fn fill(&self, cfg: &std::sync::Arc<Config>, account: &Account, model: &str) {
         if !self.enabled {
             return;
         }
         let Ok(mut idle) = self.idle.lock() else {
             return;
         };
-        if idle
-            .slot
-            .as_ref()
-            .is_some_and(|s| s.born.elapsed() < FRESH && s.scope == account.scope)
-            || idle
-                .last
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+        if idle.slot.as_ref().is_some_and(|s| {
+            s.born.elapsed() < FRESH && s.scope == account.scope && s.model == model
+        }) || idle
+            .last
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
         {
             return;
         }
         let cfg = cfg.clone();
         let a = account.clone();
+        let model = model.to_owned();
         let born = Instant::now();
         idle.last = Some(born);
         idle.slot = Some(Pending {
             scope: a.scope,
             born,
-            task: tokio::spawn(async move { connect(&cfg, &a, None).await }),
+            model: model.clone(),
+            task: tokio::spawn(async move { connect(&cfg, &a, None, &model).await }),
         });
     }
     pub async fn checkout(
@@ -229,13 +272,12 @@ impl Standby {
         cfg: &Config,
         account: &Account,
         cache: &str,
+        model: &str,
     ) -> Result<(Socket, &'static str), Setup> {
         let pending = self.idle.lock().ok().and_then(|mut idle| {
-            if idle
-                .slot
-                .as_ref()
-                .is_some_and(|s| s.scope == account.scope && s.born.elapsed() < FRESH)
-            {
+            if idle.slot.as_ref().is_some_and(|s| {
+                s.scope == account.scope && s.model == model && s.born.elapsed() < FRESH
+            }) {
                 idle.slot.take()
             } else {
                 None
@@ -259,7 +301,7 @@ impl Standby {
                 _ => {}
             }
         }
-        connect(cfg, account, Some(cache))
+        connect(cfg, account, Some(cache), model)
             .await
             .map(|s| (s, "cold"))
     }
@@ -269,7 +311,7 @@ impl Standby {
 // previous turn's output to a new request. No background generation or ping.
 pub fn reusable(socket: &mut Socket) -> bool {
     for _ in 0..8 {
-        match socket.next().now_or_never() {
+        match socket.inner.next().now_or_never() {
             None => return true,
             Some(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
             Some(Some(Ok(Message::Text(b))))
@@ -302,7 +344,7 @@ impl Upstream {
         }
         let size = b.len();
         let deadline = Duration::from_secs(15.max(size.div_ceil(128 << 10) as u64));
-        tokio::time::timeout(deadline, socket.send(Message::Text(b.into())))
+        tokio::time::timeout(deadline, socket.inner.send(Message::Text(b.into())))
             .await
             .map_err(|_| "websocket_write_uncertain")?
             .map_err(|_| "websocket_write_uncertain")?;
@@ -347,7 +389,7 @@ impl Upstream {
     pub async fn next_frame(&mut self) -> Result<String, &'static str> {
         loop {
             match self {
-                Self::Ws(socket) => match socket.next().await {
+                Self::Ws(socket) => match socket.inner.next().await {
                     Some(Ok(Message::Text(frame))) => return Ok(frame.to_string()),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                     _ => return Err("websocket_closed_or_invalid"),
@@ -395,6 +437,18 @@ impl Upstream {
 mod handshake_tests {
     use super::*;
     #[test]
+    fn routing_accepts_only_supported_default_and_bounded_state() {
+        assert_eq!(
+            route_hint("gpt-6.3-astra").unwrap(),
+            "model=gpt-6.3-astra;tier=default"
+        );
+        assert!(route_hint("gpt-6.3-astra;tier=priority").is_err());
+        assert!(checked_state("ok").is_some());
+        for v in ["", "line\nfeed", "\0", &"a".repeat(8193)] {
+            assert!(checked_state(v).is_none());
+        }
+    }
+    #[test]
     fn speculative_headers_are_session_free() {
         let a = Account {
             scope: [1; 32],
@@ -417,6 +471,7 @@ mod handshake_tests {
         let abort = task.abort_handle();
         pool.idle.lock().unwrap().slot = Some(Pending {
             scope: [1; 32],
+            model: crate::config::MODELS[0].into(),
             born: Instant::now() - FRESH,
             task,
         });
