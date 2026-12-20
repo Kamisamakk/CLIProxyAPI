@@ -507,6 +507,13 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 	}
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
+	lease, proceed := wbEnter(c, rawJSON, modelName)
+	if !proceed {
+		return
+	}
+	if lease != nil {
+		defer lease.release()
+	}
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	setSSEHeaders := func() {
 		c.Header("Content-Type", "text/event-stream")
@@ -540,6 +547,11 @@ func (h *OpenAIAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byt
 		return
 	}
 	upstreamHeaders = resolvedHeaders
+	if lease != nil {
+		stopKeepAlive()
+		h.serveWorkBuddyStream(c, flusher, lease, commitSSE, &committed, func(err error) { cliCancel(err) }, dataChan, errChan)
+		return
+	}
 	waitKeepAliveC, canWriteWaitKeepAlive, stopWaitKeepAlive := h.StartContinuityWaitKeepAliveForPeek(c, keepAliveC)
 	defer stopWaitKeepAlive()
 

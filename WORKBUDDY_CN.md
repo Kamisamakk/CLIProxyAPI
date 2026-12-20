@@ -2,6 +2,26 @@
 
 本分支 `codex/workbuddy-next` 合入了 [CLIProxyAPI v8.1.32](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.32)。需要保持原缓存键行为时，可选 [基于 v8.1.31 的连接复用版](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-h2)。两版都沿用 WorkBuddy 的 OpenAI Chat Completions 流式接口。
 
+## wb8 的顺序和交付保障
+
+仅作用于有可靠对话身份的 WorkBuddy GPT 流式 Chat 请求。用户仍通过本机 HTTP 接口调用，工具授权、参数业务校验和执行都留在客户端。
+
+1. **按会话排队。** 同一调用方、对话和代理按进入队列的顺序交付。每个队列最多等待 8 项，进程内排队请求体合计上限 128 MiB。队头取消会交给下一项，等待中的请求取消会移出队列。不同对话、不同子代理独立处理。
+2. **校验上游事件。** 检查响应 ID、续接父 ID、事件序号、输出位置、工具 ID 和参数。允许多个工具交错生成、按不同顺序完成，允许缺失序号和合法跳号。发现矛盾时放弃当前连接和续接依据，不换账号重放本轮。握手失败或生成前明确拒绝声明时仍可按原策略回退。
+3. **先收齐再发布。** 正文与思考可以继续流式传输。工具参数先收齐，只有工具 ID 和索引完整、终态正确且流无尾部错误时，才将整组工具放在同一个 SSE JSON 事件中。工具终态、用量和 `[DONE]` 与该事件共同写入。取消、空流、参数冲突或尾部失败不发送伪成功。
+4. **防止重复下发。** 写出任何可执行工具前，按调用方与会话记录一枚 15 分钟的发送标记。显式 `Idempotency-Key` 优先，否则取 `X-Conversation-Message-Id` 或 `X-Request-Id`，并与请求体摘要绑定。不使用可跨轮复用的根 ID 或跟踪 ID。没有这些标识时不推断重复请求。纯文本不写工具标记。
+
+启用本机 bbolt 时标记可以跨进程重启。标记只含摘要和状态，不存正文、参数或密钥。未使用本机 bbolt 时，防重只在当前进程内生效。客户端收到指令后是否执行，桥接无法直接确认。写入和刷新失败也可能已有字节送达，所以宁可保留标记，不会静默发送第二批工具。
+
+| 状态 | 含义和处理 |
+|---|---|
+| 409 | 同一个工具请求已进入发送阶段，接收状态可能不明确。先核对客户端工具执行记录，不要直接改 ID 重发。 |
+| 422 | 批次参数、工具 ID 或尾部结果缺失、重复或不匹配。核对当前批次，不要用其他轮次的结果补齐。 |
+| 429 | 该会话队列或总等待内存已满。等待运行中的任务结束。 |
+| 503 | 发送标记存储不可用。检查本机存储状态。 |
+
+若已经发送 SSE 响应头，后续错误可能以流内错误返回。单次写入不等于网络原子送达，更不意味着外部工具能保证精确执行一次。升级时先排空活动请求并观察连接关闭，不能把访问日志的 200 当成客户端确认。
+
 ## wb7 的批量工具协议
 
 在受支持的 GPT-6.3 Astra 流上，桥接按 [Codex 原生输入结构](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/tests/suite/responses_lite.rs) 组织工具和开发者消息。WorkBuddy 仍看到普通的 Chat 工具调用。无工具时沿用原来的文字流。
@@ -17,7 +37,7 @@
 
 ## WebSocket 长连接与增量上下文
 
-WorkBuddy 仍发送完整的 Chat Completions 历史。桥接只为可验证的 WorkBuddy 对话保留上游 Responses WebSocket，最多 16 条连接，空闲 150 秒后回收。账号、授权、模型、代理、调用方和对话共同决定连接归属。每条连接只处理一个正在生成的回复。遇到并行分支或容量已满时，新请求走独立的 HTTP/2 流，不等待原分支输出。
+WorkBuddy 仍发送完整的 Chat Completions 历史。桥接只为可验证的 WorkBuddy 对话保留上游 Responses WebSocket，最多 16 条连接，空闲 150 秒后回收。账号、授权、模型、代理、调用方和对话共同决定连接归属。HTTP 入口先按会话排队，每条连接只处理一个正在生成的回复。执行器遇到其他分支占用或容量已满时可回退独立的 HTTP/2 流。
 
 | 日志模式 | 上游发送的内容 |
 |---|---|
@@ -62,6 +82,7 @@ WorkBuddy 发来的合法 `X-Conversation-Id` 可用于区分同一调用方的�
 
 ```sh
 go mod verify
+go test ./sdk/api/handlers ./sdk/api/handlers/openai -run 'WorkBuddy|WebsocketBootstrap|WebsocketTurn|ForwardStream' -count=3
 go test ./internal/runtime/executor/helps -run 'Test(WorkBuddy|APIWebsocket|NewUtlsHTTPClient|UtlsRoundTripper|FallbackRoundTripper)' -count=1
 go test ./internal/runtime/executor -run '^Test(WorkBuddy|Codex(PromptCache|ExecutorCacheHelper|UpstreamCompression|Executor_Compress|CompressionContentEncoding))' -count=1
 go test ./internal/runtime/executor/helps -run '^$' -bench 'BenchmarkAPIWebsocketTimeline|BenchmarkWorkBuddyDelta' -benchmem -count=3
