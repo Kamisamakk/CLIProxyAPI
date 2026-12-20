@@ -924,9 +924,14 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 	if e == nil || sess == nil || conn == nil {
 		return
 	}
+	readMessage := conn.ReadMessage
+	if sess.wb != nil {
+		conn.SetReadLimit(wbMaxWSMessage)
+		readMessage = func() (int, []byte, error) { return readWorkBuddyMessage(conn, wbMaxWSMessage) }
+	}
 	for {
 		extendCodexWebsocketReadDeadline(conn)
-		msgType, payload, errRead := conn.ReadMessage()
+		msgType, payload, errRead := readMessage()
 		if errRead != nil {
 			sess.connMu.Lock()
 			recoverTransport := sess.recoverTransport

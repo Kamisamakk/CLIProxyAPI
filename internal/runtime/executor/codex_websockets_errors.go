@@ -330,6 +330,11 @@ func websocketHandshakeBodyWithReadErr(resp *http.Response) ([]byte, error) {
 }
 
 func recordWebsocketUpgradeRejection(ctx context.Context, cfg *config.Config, wsReqLog helps.UpstreamRequestLog, resp *http.Response) []byte {
+	if ctx != nil && resp != nil && resp.Body != nil {
+		if id, _ := ctx.Value(workBuddyRouteKey{}).(string); id != "" {
+			resp.Body = http.MaxBytesReader(nil, resp.Body, wbMaxUpgradeBody)
+		}
+	}
 	bodyErr, errRead := websocketHandshakeBodyWithReadErr(resp)
 	if resp != nil {
 		helps.RecordAPIWebsocketUpgradeRejection(ctx, cfg, websocketUpgradeRequestLog(wsReqLog), resp.StatusCode, resp.Header.Clone(), bodyErr)

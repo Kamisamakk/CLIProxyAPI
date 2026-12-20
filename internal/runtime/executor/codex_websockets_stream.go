@@ -88,8 +88,13 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		isEphemeralSession = true
 		sess = newEphemeralCodexWebsocketSession()
 	}
-	wb := sess.wb
+	var wb *workBuddySocket
+	var wbStats *wbTurnStats
 	if sess != nil {
+		wb = sess.wb
+		if wb != nil {
+			wbStats = &wbTurnStats{started: time.Now()}
+		}
 		sess.connMu.Lock()
 		sess.recoverTransport = cliproxyexecutor.DownstreamWebsocket(ctx)
 		sess.turnContext = ctx
@@ -99,6 +104,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	unlockStreamSession := func() {
 		if sess != nil && streamSessionLocked {
 			if wb != nil {
+				wbStats.report(ctx, wb.completed && ctx.Err() == nil)
 				e.releaseWorkBuddy(sess, ctx.Err() != nil)
 			}
 			sess.reqMu.Unlock()
@@ -155,6 +161,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		helps.RecordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
 	}
 	dialStarted := time.Now()
+	if wb != nil {
+		wbStats.prepare = dialStarted.Sub(wbStats.started)
+	}
 	var conn *websocket.Conn
 	var closer *websocketConnectionCloser
 	var respHS *http.Response
@@ -232,13 +241,16 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	}
 	wbIncremental := false
 	if wb != nil {
-		setup := time.Since(dialStarted)
+		framing := time.Now()
+		wbStats.setup = framing.Sub(dialStarted)
 		wire, mode, reused := wb.wire(conn, clientBody)
 		wbIncremental = mode == "delta" || mode == "tool_delta"
 		wsReqBody = frameCodexWebsocketRequestBody(wire)
 		wsReqLog.Body = prepared.sessionInstructions.LogBody(wsReqBody)
 		helps.RecordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
-		log.Infof("workbuddy-ws: mode=%s reused=%t setup_ms=%d full_bytes=%d wire_bytes=%d", mode, reused, setup.Milliseconds(), len(clientBody), len(wsReqBody))
+		wbStats.mode, wbStats.reused = mode, reused
+		wbStats.payloadSize, wbStats.frameSize = len(clientBody), len(wsReqBody)
+		wbStats.frame = time.Since(framing)
 	}
 	recordAPIWebsocketHandshake(ctx, e.cfg, respHS)
 	reporter.StartResponseTTFT()
@@ -263,6 +275,10 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	effortUpdate := sess.inheritEffort(reporter, clientBody)
 	prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
 	cliproxyexecutor.MarkUpstreamAttempt(ctx)
+	var wbWriteStart time.Time
+	if wb != nil {
+		wbWriteStart = time.Now()
+	}
 	if errSend := writeCodexWebsocketRequest(ctx, sess, conn, closer, wsReqBody); errSend != nil {
 		errSend = mapCodexWebsocketWriteError(sess, conn, errSend)
 		helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
@@ -272,7 +288,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			return nil, &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: errSend}
+			return nil, workBuddyTransportError(errSend)
 		}
 		if sess != nil && !isEphemeralSession && cliproxyexecutor.DownstreamWebsocket(ctx) {
 			// A failed write may still have delivered the create: never send it again.
@@ -373,6 +389,10 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		}
 	}
 
+	if wb != nil {
+		wbStats.sent = time.Now()
+		wbStats.write = wbStats.sent.Sub(wbWriteStart)
+	}
 	if optimizeMultiAgentV2 || multiAgentV2Conflict {
 		sess.setMultiAgentV2Optimized(conn, optimizeMultiAgentV2 && !multiAgentV2Conflict)
 	}
@@ -430,7 +450,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			if errRead != nil {
 				mappedErr := codexWebsocketTurnEventID(mapCodexWebsocketReadError(errRead), originalPayload)
 				if wb != nil && ctx.Err() == nil {
-					mappedErr = &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: mappedErr}
+					mappedErr = workBuddyTransportError(mappedErr)
 				}
 				if sess != nil {
 					e.invalidateUpstreamConn(sess, conn, "read_error", mappedErr)
@@ -497,6 +517,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				continue
 			}
+			wbStats.observe(payload)
 			observeCodexTokenEvent(reporter, payload)
 			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
@@ -637,7 +658,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if eventType != "response.incomplete" {
 					if wb != nil {
-						wb.history.Complete(clientBody, completedPayload)
+						wb.history.Complete(clientBody, helps.WorkBuddyToolTerminal(completedPayload, outputItemsByIndex, outputItemsFallback))
 						wb.completed = true
 					}
 					cacheCodexReasoningReplayFromCompleted(replayScope, completedPayload)
@@ -814,7 +835,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				mappedErr := codexWebsocketTurnEventID(mapCodexWebsocketReadError(errRead), originalPayload)
 				if wb != nil && ctx.Err() == nil {
-					mappedErr = &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: mappedErr}
+					mappedErr = workBuddyTransportError(mappedErr)
 				}
 				terminateReason = "read_error"
 				terminateErr = mappedErr
@@ -843,6 +864,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			if len(payload) == 0 {
 				continue
 			}
+			wbStats.observe(payload)
 			observeCodexTokenEvent(reporter, payload)
 			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
@@ -939,7 +961,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if eventType != "response.incomplete" {
 					if wb != nil {
-						wb.history.Complete(clientBody, completedPayload)
+						wb.history.Complete(clientBody, helps.WorkBuddyToolTerminal(completedPayload, outputItemsByIndex, outputItemsFallback))
 						wb.completed = true
 					}
 					cacheCodexReasoningReplayFromCompleted(replayScope, completedPayload)

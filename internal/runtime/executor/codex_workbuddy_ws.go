@@ -3,7 +3,9 @@ package executor
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -21,6 +23,35 @@ type workBuddyRouteKey struct{}
 
 const wbWSLimit = 16
 const wbWSIdle = 150 * time.Second
+const wbMaxWSMessage = 64 << 20
+const wbMaxUpgradeBody = 64 << 10
+
+// Use both limits. Gorilla counts the bytes in the incoming frames, whereas
+// NextReader exposes the decompressed message to the application.
+func readWorkBuddyMessage(conn *websocket.Conn, max int64) (int, []byte, error) {
+	kind, reader, err := conn.NextReader()
+	if err != nil {
+		return kind, nil, err
+	}
+	b, err := io.ReadAll(io.LimitReader(reader, max+1))
+	if int64(len(b)) > max {
+		return kind, nil, websocket.ErrReadLimit
+	}
+	return kind, b, err
+}
+
+// Preserve request-local statuses (notably 413) instead of recasting them
+// as an ambiguous 502. Unknown delivery must not start another model turn.
+func workBuddyTransportError(err error) error {
+	var scoped cliproxyexecutor.RequestScopedError
+	if errors.Is(err, websocket.ErrReadLimit) {
+		return mapCodexWebsocketReadError(&websocket.CloseError{Code: websocket.CloseMessageTooBig})
+	}
+	if err == nil || (errors.As(err, &scoped) && scoped.IsRequestScoped()) {
+		return err
+	}
+	return &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: err}
+}
 
 // Only recognize the validated WorkBuddy conversation. Client-supplied request
 // IDs, changing trace headers and caller-wide cache keys are not session IDs.
