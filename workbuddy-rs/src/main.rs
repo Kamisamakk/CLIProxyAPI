@@ -9,7 +9,7 @@ use async_stream::stream;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -30,7 +30,8 @@ use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use transport::{Setup, Upstream};
 
 struct App {
-    config: Config,
+    config: Arc<Config>,
+    standby: transport::Standby,
     http: reqwest::Client,
     receipts: Arc<DeliveryDb>,
     sessions: Sessions,
@@ -46,6 +47,7 @@ fn failure(code: Failure) -> Response {
     let status = match code {
         "unauthorized" => 401,
         "tool_already_released"
+        | "request_in_flight"
         | "websocket_write_uncertain"
         | "http_write_uncertain"
         | "websocket_closed_or_invalid"
@@ -73,6 +75,9 @@ async fn models(State(app): State<Shared>, h: HeaderMap) -> Response {
     if app.config.authorize(&h).is_none() {
         return failure("unauthorized");
     }
+    if let Ok(accounts) = app.accounts().await {
+        app.standby.fill(&app.config, &accounts[0]);
+    }
     let data = MODELS
         .iter()
         .map(|m| json!({"id":m,"object":"model","owned_by":"openai"}))
@@ -80,10 +85,20 @@ async fn models(State(app): State<Shared>, h: HeaderMap) -> Response {
     Json(json!({"object":"list","data":data})).into_response()
 }
 
+impl App {
+    async fn accounts(&self) -> Result<Vec<config::Account>, Failure> {
+        let cfg = self.config.clone();
+        tokio::task::spawn_blocking(move || cfg.accounts())
+            .await
+            .map_err(|_| "no_access")?
+            .map_err(|_| "no_access")
+    }
+}
 struct Turn {
     app: Shared,
     req: Value,
     id: Identity,
+    lease: Option<state::Reservation>,
     _capacity: OwnedSemaphorePermit,
     session: OwnedMutexGuard<Session>,
     stream: bool,
@@ -91,10 +106,25 @@ struct Turn {
     started: Instant,
 }
 
-async fn chat(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn chat(State(app): State<Shared>, request: Request) -> Response {
     let started = Instant::now();
-    let Some(caller) = app.config.authorize(&headers) else {
+    let Some(caller) = app.config.authorize(request.headers()) else {
         return failure("unauthorized");
+    };
+    let id = match Identity::new(&caller, request.headers()) {
+        Ok(v) => v,
+        Err(e) => return failure(e),
+    };
+    // Enqueue at header admission. A small follower must not overtake a
+    // large upload while the body extractor or JSON parser is still busy.
+    let session = match app.sessions.enter(id.lane).await {
+        Ok(v) => v,
+        Err(e) => return failure(e),
+    };
+    let headers = request.headers().clone();
+    let body = match Bytes::from_request(request, &app).await {
+        Ok(b) => b,
+        Err(e) => return e.into_response(),
     };
     let Ok(capacity) = app
         .admission
@@ -103,15 +133,10 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Res
     else {
         return failure("busy");
     };
-    let id = match Identity::new(&caller, &headers, &body) {
-        Ok(v) => v,
-        Err(e) => return failure(e),
-    };
     let req = match events::parse(std::str::from_utf8(&body).unwrap_or("")) {
         Ok(v) => v,
         Err(_) => return failure("invalid_json"),
     };
-    drop(body);
     let Some(model) = req["model"]
         .as_str()
         .filter(|v| MODELS.contains(v))
@@ -123,19 +148,18 @@ async fn chat(State(app): State<Shared>, headers: HeaderMap, body: Bytes) -> Res
         return failure("default_tier_only");
     }
     let streaming = req["stream"].as_bool().unwrap_or(false);
-    let session = match app.sessions.enter(id.lane).await {
-        Ok(v) => v,
+    let lease = match id.receipt(&caller, &headers, &body, &req["messages"]) {
+        Ok(Some((key, legacy))) => match app.receipts.reserve(key, legacy) {
+            Ok(r) => Some(r),
+            Err(e) => return failure(e),
+        },
+        Ok(None) => None,
         Err(e) => return failure(e),
     };
-    if let Some(key) = &id.receipt {
-        match app.receipts.seen(key) {
-            Ok(true) => return failure("tool_already_released"),
-            Err(e) => return failure(e),
-            _ => {}
-        }
-    }
+    drop(body);
     let turn = Turn {
         app,
+        lease,
         req,
         id,
         session,
@@ -186,15 +210,17 @@ struct Attempt {
     route: config::Hash,
     bytes: usize,
     reused: bool,
+    dial: &'static str,
+    wait_ms: u128,
     kind: &'static str,
     previous: Option<String>,
 }
 
 impl Turn {
-    async fn begin(&mut self, force_full: bool) -> Result<Attempt, Failure> {
+    async fn begin(&mut self, retry: Option<config::Hash>) -> Result<Attempt, Failure> {
         let cfg = &self.app.config;
-        let mut accounts = cfg.accounts().map_err(|_| "no_access")?;
-        let mut old = if force_full {
+        let mut accounts = self.app.accounts().await?;
+        let mut old = if retry.is_some() {
             None
         } else {
             self.session.link.take()
@@ -217,6 +243,9 @@ impl Turn {
             && let Some(i) = accounts.iter().position(|a| route_for(a) == live.route)
         {
             accounts[..=i].rotate_right(1);
+        }
+        if let Some(original) = retry {
+            accounts.retain(|a| route_for(a) == original);
         }
         for a in accounts {
             let route = route_for(&a);
@@ -248,17 +277,26 @@ impl Turn {
                 plan.allowed.clone(),
                 last.as_deref(),
             );
+            let mut dial = "session";
+            let waiting = Instant::now();
             if socket.is_none() {
-                match transport::connect(cfg, &a, &cache).await {
-                    Ok(s) => socket = Some(s),
+                match self.app.standby.checkout(cfg, &a, &cache).await {
+                    Ok((s, mode)) => {
+                        socket = Some(s);
+                        dial = mode;
+                    }
                     Err(Setup::Auth) => continue,
-                    Err(Setup::Http) => {}
+                    Err(Setup::Http) => {
+                        dial = "fallback";
+                    }
                     Err(Setup::Unavailable) => return Err("websocket_handshake_failed"),
                 }
             }
+            let wait_ms = waiting.elapsed().as_millis();
             let wire = plan.wire.take();
             let (upstream, bytes, kind) = if let Some(socket) = socket {
                 let (upstream, len) = Upstream::send(socket, &wire).await?;
+                self.app.standby.fill(cfg, &a);
                 (upstream, len, "ws")
             } else {
                 history = History::default();
@@ -276,6 +314,8 @@ impl Turn {
                 route,
                 bytes,
                 reused,
+                dial,
+                wait_ms,
                 kind,
                 previous,
             });
@@ -285,10 +325,10 @@ impl Turn {
 
     fn output(mut self) -> impl futures_util::Stream<Item = Result<Bytes, Failure>> + Send {
         stream! {
-            let mut fresh = false;
+            let mut retry = None;
             let mut exposed = false;
             'attempts: loop {
-                let mut a = match self.begin(fresh).await {
+                let mut a = match self.begin(retry).await {
                     Ok(attempt) => attempt,
                     Err(e) => { yield Err(e); return; }
                 };
@@ -299,9 +339,9 @@ impl Turn {
                 }
                 let submitted = self.started.elapsed().as_millis();
                 let mut first = None;
-                let mut pulse = tokio::time::interval(Duration::from_secs(15));
+                let period=Duration::from_secs(15);
+                let mut pulse = tokio::time::interval_at(tokio::time::Instant::now()+period,period);
                 pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                pulse.tick().await;
                 loop {
                     let raw = {
                         // A local SSE heartbeat must not reset the upstream idle
@@ -330,8 +370,8 @@ impl Turn {
                     }
                     let step = match a.events.push(&raw) {
                         Ok(s) => s,
-                        Err(e) if e == "previous_response_not_found" && a.previous.is_some() && !fresh && !exposed => {
-                            fresh = true;
+                        Err(e) if e == "previous_response_not_found" && a.previous.is_some() && retry.is_none() && !exposed => {
+                            retry = Some(a.route);
                             continue 'attempts;
                         }
                         Err(e) => { yield Err(e); return; }
@@ -356,8 +396,9 @@ impl Turn {
                             yield Err("invalid_tool_call");return;
                         }
                         let tools = end.assistant["tool_calls"].as_array().map_or(0, Vec::len);
-                        if tools > 0 && let Some(key) = self.id.receipt
-                            && let Err(e) = self.app.receipts.mark(key).await {
+                        let checked=self.started.elapsed().as_micros();
+                        if tools > 0 && let Some(lease) = self.lease.take()
+                            && let Err(e) = lease.mark().await {
                             yield Err(e); return;
                         }
                         if self.stream {
@@ -374,9 +415,9 @@ impl Turn {
                             });
                             bytes = reply.to_string().into_bytes();
                         }
-                        eprintln!("turn transport={} mode={} reused={} batch={} frame_bytes={} submitted_ms={} output_ms={} total_ms={} calls={}",
+                        eprintln!("turn transport={} mode={} reused={} batch={} frame_bytes={} submitted_ms={} output_ms={} total_ms={} calls={} dial={} wait_ms={} release_us={}",
                             a.kind, a.plan.mode, a.reused, a.plan.batch, a.bytes, submitted, first.unwrap_or(0),
-                            self.started.elapsed().as_millis(), tools);
+                            self.started.elapsed().as_millis(), tools,a.dial,a.wait_ms,self.started.elapsed().as_micros()-checked);
                         if self.id.persistent && let Upstream::Ws(socket) = a.upstream {
                             a.history.commit(a.plan, &end.response_id, &end.assistant, end.outer_id.as_deref());
                             self.session.link = Some(Link {
@@ -397,9 +438,14 @@ impl Turn {
 }
 
 async fn start() -> Result<(), &'static str> {
-    let config = Config::load()?;
+    let config = Arc::new(Config::load()?);
     let addr = (Ipv4Addr::LOCALHOST, config.port);
-    config.accounts()?;
+    let accounts = config.accounts()?;
+    let enabled = match std::env::var("WB_RS_PRECONNECT").as_deref() {
+        Ok("0") => false,
+        Ok("1") | Err(std::env::VarError::NotPresent) => true,
+        _ => return Err("invalid WB_RS_PRECONNECT"),
+    };
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|_| "port not available")?;
@@ -407,17 +453,20 @@ async fn start() -> Result<(), &'static str> {
     let http = transport::http_client(&config)?;
     let app = Arc::new(App {
         config,
+        standby: transport::Standby::new(enabled),
         receipts,
         http,
         sessions: Sessions::default(),
         admission: Arc::new(Semaphore::new(128 << 20)),
     });
+    app.standby.fill(&app.config, &accounts[0]);
     let weak = Arc::downgrade(&app);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
             let Some(app) = weak.upgrade() else { break };
-            app.sessions.reap()
+            app.sessions.reap();
+            app.standby.reap();
         }
     });
     let router = Router::new()

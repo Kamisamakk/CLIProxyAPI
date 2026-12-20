@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::protocol::{BATCH_LIMIT, MAX_ARGUMENT_BYTES, MAX_CALL_ID_BYTES, MAX_CALLS};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -103,6 +104,15 @@ fn bind(value: &mut String, new: &str) -> Checked<()> {
 }
 
 impl Events {
+    fn argument_limit(&self) -> usize {
+        if self.batch {
+            // Allow framing overhead; each projected call must also fit by itself.
+            (BATCH_LIMIT + 1) * MAX_ARGUMENT_BYTES
+        } else {
+            MAX_ARGUMENT_BYTES
+        }
+    }
+
     pub fn new(model: &str, batch: bool, allowed: HashSet<String>, previous: Option<&str>) -> Self {
         Self {
             model: model.into(),
@@ -215,6 +225,7 @@ impl Events {
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 self.generated = true;
                 let i = self.slot(&event, &Value::Null, "function_call", None)?;
+                let limit = self.argument_limit();
                 let item = &mut self.items[i];
                 if item.done || item.args_done {
                     return Err(ORDER);
@@ -225,13 +236,13 @@ impl Events {
                         return Err(ORDER);
                     }
                     let delta = event["delta"].as_str().ok_or(TOOL)?;
-                    if item.arguments.len().saturating_add(delta.len()) > 64 << 20 {
+                    if item.arguments.len().saturating_add(delta.len()) > limit {
                         return Err(TOOL);
                     }
                     item.arguments.push_str(delta);
                 } else {
                     item.args_done = true;
-                    item.confirm(string(&event, "arguments")?)?;
+                    item.confirm(string(&event, "arguments")?, limit)?;
                 }
             }
             "response.output_text.delta"
@@ -357,6 +368,7 @@ impl Events {
         terminal: bool,
         step: &mut Step,
     ) -> Checked<()> {
+        let limit = self.argument_limit();
         let s = &mut self.items[i];
         if added {
             if s.added || s.done || s.args_done || !s.arguments.is_empty() {
@@ -379,7 +391,7 @@ impl Events {
                     return Err(TOOL);
                 }
                 bind(&mut s.name, string(item, "name")?)?;
-                s.confirm(string(item, "arguments")?)?;
+                s.confirm(string(item, "arguments")?, limit)?;
             }
             "message" => {
                 if !matches!(string(item, "role")?, "" | "assistant") {
@@ -536,10 +548,14 @@ impl Events {
             return Ok((calls, None));
         }
         if !self.batch {
+            if order.len() > MAX_CALLS {
+                return Err(TOOL);
+            }
             for &i in order {
                 let item = &self.items[i];
                 if !self.allowed.contains(&item.name)
                     || item.name == WRAPPER
+                    || item.call.len() > MAX_CALL_ID_BYTES
                     || !parse(&item.arguments)?.is_object()
                 {
                     return Err(TOOL);
@@ -557,10 +573,13 @@ impl Events {
         }
         let body = parse(&outer.arguments)?;
         let list = body["calls"].as_array().ok_or(BATCH)?;
-        if body.as_object().map(Map::len) != Some(1) || !(1..=16).contains(&list.len()) {
+        if body.as_object().map(Map::len) != Some(1) || !(1..=BATCH_LIMIT).contains(&list.len()) {
             return Err(BATCH);
         }
-        let mut seen = HashSet::new();
+        // Value equality ignores object key order but preserves array order.
+        // At most 16 borrowed pairs avoid cloning, sorting and serializing
+        // every argument object a second time for duplicate detection.
+        let mut seen = Vec::with_capacity(list.len());
         for (i, entry) in list.iter().enumerate() {
             let name = entry["name"].as_str().ok_or(BATCH)?;
             let args = &entry["arguments"];
@@ -571,21 +590,27 @@ impl Events {
             {
                 return Err(BATCH);
             }
-            let mut canonical = args.clone();
-            canonical.sort_all_objects();
-            if !seen.insert((name, canonical.to_string())) {
+            if seen.contains(&(name, args)) {
+                return Err(BATCH);
+            }
+            seen.push((name, args));
+            let arguments = args.to_string();
+            if arguments.len() > MAX_ARGUMENT_BYTES {
                 return Err(BATCH);
             }
             let id = Sha256::digest(format!("workbuddy-batch\0{}\0{}", outer.call, i));
             let id = format!("call_wb_{:x}", id);
-            calls.push(chat_call(&id[..40], name, &args.to_string()));
+            calls.push(chat_call(&id[..40], name, &arguments));
         }
         Ok((calls, Some(outer.call.clone())))
     }
 }
 
 impl Item {
-    fn confirm(&mut self, value: &str) -> Checked<()> {
+    fn confirm(&mut self, value: &str, limit: usize) -> Checked<()> {
+        if value.len() > limit {
+            return Err(TOOL);
+        }
         if value.is_empty() {
             return Ok(());
         }
@@ -854,6 +879,46 @@ mod tests {
             done.assistant,
             consume(&mut stream(true), terminal).done.unwrap().assistant
         );
+    }
+
+    #[test]
+    fn nested_batch_keys_are_order_independent_but_arrays_are_ordered() {
+        let mut e = stream(true);
+        let wrapper = batch(
+            r#"{"calls":[{"name":"lookup","arguments":{"x":{"a":1,"b":2},"y":[1,2]}},{"name":"lookup","arguments":{"y":[1,2],"x":{"b":2,"a":1}}}]}"#,
+        );
+        assert_eq!(
+            e.push(&end(json!([wrapper])).to_string()).unwrap_err(),
+            BATCH
+        );
+        let wrapper = batch(
+            r#"{"calls":[{"name":"lookup","arguments":{"x":[1,2]}},{"name":"lookup","arguments":{"x":[2,1]}}]}"#,
+        );
+        let step = consume(&mut stream(true), end(json!([wrapper])));
+        let done = step.done.unwrap();
+        assert_eq!(
+            done.assistant["tool_calls"][1]["function"]["arguments"],
+            r#"{"x":[2,1]}"#
+        );
+    }
+
+    #[test]
+    fn reject_calls_too_large_to_replay_before_delivery() {
+        let mut e = stream(false);
+        let long_id = "a".repeat(MAX_CALL_ID_BYTES + 1);
+        assert_eq!(
+            e.push(&end(json!([normal(&long_id, "{}")])).to_string())
+                .unwrap_err(),
+            TOOL
+        );
+        let mut e = stream(false);
+        let large = "x".repeat(MAX_ARGUMENT_BYTES + 1);
+        let frame = json!({"type":"response.function_call_arguments.delta","item_id":"fc_a","delta": large});
+        assert_eq!(e.push(&frame.to_string()).unwrap_err(), TOOL);
+        let mut e = stream(true);
+        let args = json!({"calls":[{"name":"lookup","arguments":{"text": large}}]});
+        let terminal = end(json!([batch(&args.to_string())]));
+        assert_eq!(e.push(&terminal.to_string()).unwrap_err(), BATCH);
     }
 
     #[test]

@@ -8,8 +8,10 @@ use std::io::{self, Write};
 type Fingerprint = [u8; 32];
 type Result<T> = std::result::Result<T, String>;
 const BATCH: &str = "workbuddy_batch";
-const BATCH_LIMIT: usize = 16;
-const MAX_CALLS: usize = 64;
+pub(crate) const BATCH_LIMIT: usize = 16;
+pub(crate) const MAX_CALLS: usize = 64;
+pub(crate) const MAX_ARGUMENT_BYTES: usize = 1 << 20;
+pub(crate) const MAX_CALL_ID_BYTES: usize = 64;
 const BATCH_DESCRIPTION: &str = "Call the given client tools. Group independent calls in one batch; order is preserved. Use one call when a later operation needs its result.";
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ pub struct Plan {
     pub batch: bool,
     pub allowed: HashSet<String>,
     serial: bool,
+    required: bool,
     proof: Proof,
     historical_ids: HashSet<Fingerprint>,
 }
@@ -46,10 +49,15 @@ impl Plan {
     /// Check delivery, not just whether the next turn can reuse the socket.
     /// A conflict must be rejected even on stateless or HTTP-only turns.
     pub fn validate_delivery(&self, assistant: &Value, outer: Option<&str>) -> bool {
-        let calls = assistant["tool_calls"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        if calls.len() > MAX_CALLS
+        let calls = match &assistant["tool_calls"] {
+            Value::Null => &[][..],
+            Value::Array(calls) => calls.as_slice(),
+            _ => return false,
+        };
+        if assistant["role"] != "assistant"
+            || calls.len() > MAX_CALLS
+            || (self.required && calls.is_empty())
+            || (self.batch && calls.len() > BATCH_LIMIT)
             || (self.serial && calls.len() > 1)
             || outer.is_some() != (self.batch && !calls.is_empty())
             || outer.is_some_and(|id| !identifier(id) || self.historical_ids.contains(&key(id)))
@@ -61,9 +69,15 @@ impl Plan {
             let Some(id) = c["id"].as_str() else {
                 return false;
             };
-            identifier(id)
+            c["type"] == "function"
+                && identifier(id)
+                && id.len() <= MAX_CALL_ID_BYTES
+                && Some(id) != outer
                 && unique.insert(id)
                 && !self.historical_ids.contains(&key(id))
+                && c["function"]["arguments"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty() && v.len() <= MAX_ARGUMENT_BYTES)
                 && c["function"]["name"]
                     .as_str()
                     .is_some_and(|n| self.allowed.contains(n))
@@ -204,20 +218,27 @@ impl History {
                 wire["previous_response_id"] = json!(prev.response_id);
             }
         }
+        // An inherited batch already has its schema. Do not deep-copy it for
+        // every tool result; the exact declaration is still in the options hash.
+        let flat = if proof.batch && mode != "full" {
+            Vec::new()
+        } else {
+            Tools::flatten(request)
+        };
         // Match the stable Go bridge: only a small, ordinary tool set permits
         // moving a short initial system message out of the input sequence.
         let hoist = !tools.batch
             && request["model"] == "gpt-6.3-astra"
-            && !tools.flat.is_empty()
+            && !flat.is_empty()
             && tools.choice.as_ref().is_none_or(|choice| choice == "auto")
             && short_system(messages)
-            && serde_json::to_vec(&tools.flat).is_ok_and(|v| v.len() < 8 << 10);
+            && serde_json::to_vec(&flat).is_ok_and(|v| v.len() < 8 << 10);
         if mode == "full" {
             input = full_input(if hoist { &messages[1..] } else { messages })?;
         }
         if proof.batch {
             if mode == "full" {
-                input.insert(0, batch_declaration(tools.flat));
+                input.insert(0, batch_declaration(flat));
             }
             wire["parallel_tool_calls"] = json!(false);
             wire["tool_choice"] = json!("auto");
@@ -231,8 +252,8 @@ impl History {
             } else {
                 json!("")
             };
-            if !tools.flat.is_empty() {
-                wire["tools"] = Value::Array(tools.flat);
+            if !flat.is_empty() {
+                wire["tools"] = Value::Array(flat);
             }
             if let Some(choice) = tools.choice {
                 wire["tool_choice"] = choice;
@@ -244,6 +265,7 @@ impl History {
             mode,
             batch: proof.batch,
             serial: request["parallel_tool_calls"] == false,
+            required: request["tool_choice"] == "required" || request["tool_choice"].is_object(),
             allowed: tools.allowed,
             proof,
             historical_ids,
@@ -262,7 +284,7 @@ impl History {
         let previous = self.previous.take();
         if !identifier(response_id)
             || previous.is_some_and(|a| a.response_id == response_id)
-            || assistant["role"] != "assistant"
+            || !plan.validate_delivery(assistant, outer_id)
         {
             return;
         }
@@ -275,31 +297,11 @@ impl History {
         let mut calls = Vec::new();
         for item in items.as_array().into_iter().flatten() {
             if item["type"] == "function_call" {
-                let Some(name) = item["name"].as_str() else {
-                    return;
-                };
                 let Some(id) = item["call_id"].as_str() else {
                     return;
                 };
-                let digest = key(id);
-                if !plan.allowed.contains(name)
-                    || calls.contains(&digest)
-                    || plan.historical_ids.contains(&digest)
-                {
-                    return;
-                }
-                calls.push(digest);
+                calls.push(key(id));
             }
-        }
-        if outer_id.is_some() != (plan.batch && !calls.is_empty())
-            || outer_id.is_some_and(|id| {
-                !identifier(id)
-                    || calls.len() > BATCH_LIMIT
-                    || calls.contains(&key(id))
-                    || plan.historical_ids.contains(&key(id))
-            })
-        {
-            return;
         }
         self.previous = Some(Anchor {
             response_id: response_id.to_owned(),
@@ -510,10 +512,10 @@ fn assistant_items(m: &Value) -> Result<Value> {
             let name = string(&c["function"], "name")?;
             let args = string(&c["function"], "arguments")?;
             if !identifier(id)
-                || id.len() > 64
+                || id.len() > MAX_CALL_ID_BYTES
                 || !function_name(name)
-                || args.len() > 1 << 20
-                || !serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object())
+                || args.len() > MAX_ARGUMENT_BYTES
+                || !crate::events::parse(args).is_ok_and(|v| v.is_object())
             {
                 return Err("invalid historical function call".into());
             }
@@ -599,15 +601,30 @@ fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
 }
 
 struct Tools {
-    flat: Vec<Value>,
     allowed: HashSet<String>,
     choice: Option<Value>,
     batch: bool,
 }
 
 impl Tools {
+    // Called only after parse has verified every original declaration.
+    fn flatten(req: &Value) -> Vec<Value> {
+        req["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|tool| {
+                let mut f = tool["function"].clone();
+                f["type"] = json!("function");
+                if f.get("strict").is_none() {
+                    f["strict"] = Value::Bool(false);
+                }
+                f
+            })
+            .collect()
+    }
+
     fn parse(req: &Value) -> Result<Self> {
-        let mut flat = Vec::new();
         let mut allowed = HashSet::new();
         let mut batch = req["model"] == "gpt-6.3-astra"
             && req["parallel_tool_calls"] != false
@@ -640,14 +657,10 @@ impl Tools {
                 {
                     return Err("invalid function schema".into());
                 }
-                batch &= !strict && embeddable(schema, 0, &mut budget);
-                let mut definition = f.clone();
-                definition["type"] = json!("function");
-                definition["strict"] = json!(strict);
-                flat.push(definition);
+                batch = batch && !strict && embeddable(schema, 0, &mut budget);
             }
         }
-        batch &= !flat.is_empty();
+        batch &= !allowed.is_empty();
         let choice = match req.get("tool_choice") {
             None => None,
             Some(c) if c == "none" => {
@@ -670,7 +683,6 @@ impl Tools {
             _ => return Err("unsupported tool choice".into()),
         };
         Ok(Self {
-            flat,
             allowed,
             choice,
             batch,
@@ -813,6 +825,40 @@ mod tests {
         let p = h.prepare(&r, "demo").unwrap();
         assert!(!p.validate_delivery(&assistant(), Some("second")));
         assert!(!p.validate_delivery(&assistant(), Some("call_a")));
+    }
+
+    #[test]
+    fn delivery_and_continuation_enforce_the_same_tool_policy() {
+        let text = json!({"role":"assistant","content":"No tool"});
+        for choice in [
+            json!("required"),
+            json!({"type":"function","function":{"name":"lookup"}}),
+        ] {
+            let mut h = History::default();
+            let mut r = tools_request();
+            r["tool_choice"] = choice;
+            let plan = h.prepare(&r, "cache").unwrap();
+            assert!(!plan.validate_delivery(&text, None));
+            let valid = json!({"role":"assistant","tool_calls":[call("a","lookup")]});
+            assert!(plan.validate_delivery(&valid, None));
+            h.commit(plan, "resp_a", &text, None);
+            assert!(h.previous.is_none());
+        }
+        let mut h = History::default();
+        let mut r = tools_request();
+        r["parallel_tool_calls"] = json!(false);
+        let plan = h.prepare(&r, "cache").unwrap();
+        h.commit(plan, "resp_b", &assistant(), None);
+        assert!(h.previous.is_none());
+    }
+
+    #[test]
+    fn historical_duplicate_argument_keys_are_not_silently_collapsed() {
+        let mut r = tools_request();
+        add_results(&mut r);
+        r["messages"][2]["tool_calls"][0]["function"]["arguments"] =
+            json!(r#"{"path":"a","\u0070ath":"b"}"#);
+        assert!(History::default().prepare(&r, "cache").is_err());
     }
 
     #[test]

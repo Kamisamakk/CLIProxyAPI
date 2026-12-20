@@ -48,6 +48,7 @@ pub struct Config {
     pub mock: String,
 }
 
+#[derive(Clone)]
 pub struct Account {
     pub token: String,
     pub account: String,

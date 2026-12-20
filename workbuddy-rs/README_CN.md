@@ -1,4 +1,4 @@
-# WorkBuddy Rust 桥接
+# WorkBuddy Rust 桥接 0.2.0
 
 独立分支实验程序，默认只监听 `127.0.0.1:8318`。Go 稳定版在 8317 继续运行。本程序直接连接 Codex，不向 Go 版转发推理请求。根目录的 Go 服务代码保留，以下命令在 `workbuddy-rs` 目录执行。
 
@@ -21,16 +21,20 @@ cargo build --release --locked
 | WB_RS_CONFIG | 默认读取用户目录下 `.cli-proxy-api/config.yaml`。支持现有扁平配置的 api-keys、auth-dir、proxy-url |
 | WB_RS_STATE | 默认用户目录下 `.workbuddy-rs`，存放独立的 delivery.redb |
 | WB_RS_KEY | 可选。进程内单独的本机客户端密钥，覆盖配置文件里的客户端密钥 |
+| WB_RS_PRECONNECT | 默认为 1，设为 0 可关闭提前握手。两种模式都允许同会话安全续接 |
 | WB_RS_MOCK_WS | 仅测试编译允许，限 127.0.0.1，与正式凭据路径隔离 |
 
 登录由现有认证工具维护。程序只读启用的 `codex-*.json` 文件，每轮重新检查令牌版本与本地选择顺序，既不写入也不刷新授权文件。支持直连或本机 HTTP CONNECT 出站代理。不将入站 Authorization 转发到模型端。客户端密钥、端口和代理配置更改后要重启 Rust 服务。不会修改 WorkBuddy 默认模型或其他服务的配置。
 
 ## 设计
 
-- 使用 Axum、Tokio 和单一 Responses WebSocket 读取路径。借鉴 [cliproxy-rs 中的连接归属与生命周期](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/crates/cpa-exec/src/codex_ws.rs)，每个调用方、对话和子代理有独立 FIFO。上游身份或模型变化即撤销旧连接。最多保留 32 个会话，每个会话最多 8 个等待请求，空闲 150 秒后失效。没有后台推理保活。
+- 使用 Axum、Tokio 和单一 Responses WebSocket 读取路径。借鉴 [cliproxy-rs 中的连接归属与生命周期](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/crates/cpa-exec/src/codex_ws.rs)，每个调用方、对话和子代理有独立 FIFO。请求头通过鉴权后先入队，再接收和解析正文。上游身份或模型变化即撤销旧连接。最多保留 32 个会话，每个会话最多 8 个等待请求，空闲 150 秒后失效。
+- 启动、已鉴权的模型列表查询和正常 WebSocket 提交可触发一次预连接。最多储备 1 条未使用的连接，按登录文件和令牌版本隔离。握手不带会话头，不发模型请求，不定时补仓。首次使用才随请求写入 prompt_cache_key。取走的连接永远不回公共槽位。超过 55 秒、上游关闭或带残留业务帧的预连接会被弃用。刚启动、长时间闲置或多会话同时首发仍可能等待建连。
 - 借鉴 [Codex 客户端的增量请求](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/client.rs)，核对历史摘要、上一轮可见输出、工具和请求参数后，才在原连接上复用 previous_response_id。编辑消息、变更工具、断线或无法证明连续时发送完整历史。仅在上游明确拒绝关联的旧响应且无输出时，允许一次完整重建。
 - WorkBuddy 继续使用 Chat Completions，支持文本流、非流式回复、图片输入、工具与推理摘要。支持的 Astra 函数组合使用 [Responses Lite](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/tests/suite/responses_lite.rs) 的 additional_tools，声明一次 JSON 批次。只接收名单内的函数，成批校验后按调用 ID 交付，结果可逆序返回。授权、业务参数校验和执行仍在 WorkBuddy。程序不执行模型给出的程序代码。
-- 客户端可用 `Idempotency-Key`，或提供稳定的 `X-Conversation-Id` 加消息或请求 ID。发出工具前先写入 15 分钟的摘要标记。明确重复返回 409。交付状态不明时不自动重放。无稳定请求标识时无法提供重复请求防护，客户端仍需核查带有副作用的操作。
+- 推荐每次逻辑提交使用唯一的 `Idempotency-Key`，原样重试时沿用它。回传工具结果是新提交，应换新键。也支持按顺序选用 `X-Conversation-Message-Id`、`X-Request-Id`、`X-Conversation-Request-Id`。这三种标识与消息历史摘要共同防重，忽略 JSON 外层排版和对象键序，保留数组顺序与字符串内容，允许同一消息继续回传结果。升级后仍检查旧版相同正文的收据。
+- 在途重复与已交付重复分别返回 409 和错误码 `request_in_flight` 或 `tool_already_released`。工具批次通过终态校验并持久化 15 分钟摘要标记后才下发。重复请求不会清除原会话的父响应。交付状态不明时不自动重放。无稳定标识、换端口或超过防重窗口的重试没有此保障。桥接保护的是工具交付，外部系统仍需自行保证写操作幂等。
+- 日志区分 `dial=ready`（提前完成握手）、`joining`（等待同一次握手）、`cold`（现场建连）、`session`（同一会话）和 `fallback`（HTTP）。`handshake_ms` 包含隧道和握手，`wait_ms` 仅统计当前请求等连接的耗时。`release_us` 记录终态交付校验后的本机处理时间，工具批次包含收据提交。
 - 只支持现有 WorkBuddy 使用的 GPT 子集。服务层级固定 default，拒绝加速档和未实现的请求字段。授权之外不导入完整 Go 配置。没有多厂商路由、管理面板、自动登录、全量正文日志或 WebSocket 消息压缩。模型列表为本地支持列表，不代表账号一定有权使用每一项。
 
 ## 可复现实验
@@ -39,6 +43,7 @@ cargo build --release --locked
 
 ```powershell
 python -B workbuddy-rs/bench/bench_three.py --self-test
+python -B workbuddy-rs/bench/bench_three.py --rust-only --rust-pid <Rust进程号> --rust-port 8318 --seed 26122091 --groups 4 --rows 1800 --sample-ms 40
 python -B workbuddy-rs/bench/bench_three.py --rust-pid <Rust进程号> --go-pid <Go进程号> --rust-port 8318 --go-port 8319 --seed 26122082 --groups 3 --rows 1800 --sample-ms 40
 ```
 
@@ -48,8 +53,12 @@ python -B workbuddy-rs/bench/bench_three.py --rust-pid <Rust进程号> --go-pid 
 
 ```powershell
 cargo build --manifest-path workbuddy-rs/Cargo.toml --release --locked --features mock --target-dir workbuddy-rs/target/mock
+python -B workbuddy-rs/bench/guard_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --expiry --reaper --dial
+python -B workbuddy-rs/bench/soak_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --seconds 600 --sessions 12 --report-seconds 20
 python -B workbuddy-rs/bench/stress_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --sessions 4 --turns 10
 python -B workbuddy-rs/bench/stress_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --sessions 4 --turns 10 --payload-kib 1024
 ```
 
 Go 的模拟路径通过测试夹具调用真实 WebSocket 执行器，跳过正式鉴权与 HTTP 路由。原生使用隔离无登录的本机模型提供方，故障注入没有覆盖其真实 HTTP 后备。生产版不会加载模拟上游。
+
+`guard_local.py` 覆盖慢上传、取消、匿名并发提交、重启防重、过期或污染连接淘汰，以及工具交付后重试跨越清理周期。`soak_local.py` 每 3 个子代理共享一个对话标识。伪上游检查每条连接的归属、每轮的父响应和每个工具结果的位置。客户端把无副作用的查表计数作为模拟执行，分别统计重复上游提交和重复工具交付。只有最后一行 `summary` 为 `pass` 才表示整轮通过。

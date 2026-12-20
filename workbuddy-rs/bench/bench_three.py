@@ -4,6 +4,7 @@ Use Python 3.10+ with WB_BENCH_KEY in the process environment. WB_BENCH_GO_KEY
 can override it for an isolated Go control instance. Output is JSONL
 on stdout. No key, PID, prompt, response text or exception body is printed.
   python -B workbuddy-rs/bench/bench_three.py --go-pid 123 --rust-pid 456
+  python -B workbuddy-rs/bench/bench_three.py --rust-only --rust-pid 456 --groups 4
   python -B workbuddy-rs/bench/bench_three.py --self-test
 
 One native app-server serves all groups. Thread preparation is timed separately.
@@ -379,8 +380,8 @@ def measure_group(client, meter, tasks, info, interval):
     return attempts
 
 
-def summarize(rows):
-    for name in CLIENTS:
+def summarize(rows, names):
+    for name in names:
         for case in CASES:
             selected = [r for r in rows if r["client"] == name and r["case"] == case]
             ok = [r for r in selected if r["exact"]]
@@ -412,20 +413,21 @@ def summarize(rows):
 
 def benchmark(clients, meters, args):
     interval = args.sample_ms / 1000
-    for name in CLIENTS:
+    names = tuple(name for name in CLIENTS if name in clients)
+    for name in names:
         with Window(meters[name], interval) as idle:
             time.sleep(args.idle_seconds)
         emit(event="idle", client=name, resources=idle.metrics)
     rows = []
     for group in range(1, args.groups + 1):
         for phase, tasks in enumerate(group_tasks(args.seed, group, args.rows)):
-            start = (group - 1 + phase) % 3
-            order = CLIENTS[start:] + CLIENTS[:start]
+            start = (group - 1 + phase) % len(names)
+            order = names[start:] + names[:start]
             for position, name in enumerate(order, 1):
                 info = {"client": name, "group": group, "position": position}
                 emit(event="started", **info, case=tasks[0][0])
                 rows.extend(measure_group(clients[name], meters[name], tasks, info, interval))
-    summarize(rows)
+    summarize(rows, names)
     return rows
 
 
@@ -451,6 +453,13 @@ def self_test():
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         data = benchmark(clients, clients, args)
+        pair = {"native": Mock(), "rust": Mock()}
+        pair_data = benchmark(pair, pair, argparse.Namespace(**(vars(args) | {"groups": 4})))
+        assert len(pair_data) == 24
+        for name in pair:
+            for case in CASES:
+                assert sorted(r["position"] for r in pair_data
+                              if r["case"] == case and r["client"] == name) == [1, 1, 2, 2]
         bad = Mock()
         bad.measure = lambda *args: (_ for _ in ()).throw(ValueError("redact-this"))
         invalid = measure_group(bad, bad, group_tasks(5, 1, 0)[0], {}, 0.01)
@@ -484,6 +493,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--go-pid", type=int)
     parser.add_argument("--rust-pid", type=int)
+    parser.add_argument("--rust-only", action="store_true",
+                        help="compare only the Rust endpoint with native Codex")
     parser.add_argument("--go-port", type=int, default=8317)
     parser.add_argument("--rust-port", type=int, default=8318)
     parser.add_argument("--groups", type=int, default=3)
@@ -499,12 +510,14 @@ def main():
         return 0
     if os.name != "nt":
         parser.error("this benchmark requires Windows")
-    pids = (args.go_pid, args.rust_pid)
-    ports = (args.go_port, args.rust_port)
-    if not all(p and 0 < p < 2**32 for p in pids) or pids[0] == pids[1]:
-        parser.error("two distinct positive process IDs are required")
-    if ports[0] == ports[1] or not all(0 < p <= 65535 for p in ports):
-        parser.error("two distinct loopback ports are required")
+    bridges = [("rust", args.rust_pid, args.rust_port)]
+    if not args.rust_only:
+        bridges.insert(0, ("go", args.go_pid, args.go_port))
+    pids, ports = [s[1] for s in bridges], [s[2] for s in bridges]
+    if not all(p and 0 < p < 2**32 for p in pids) or len(set(pids)) != len(pids):
+        parser.error("distinct positive process IDs are required for selected bridges")
+    if len(set(ports)) != len(ports) or not all(0 < p <= 65535 for p in ports):
+        parser.error("distinct valid loopback ports are required for selected bridges")
     if min(args.groups, args.timeout) < 1 or args.rows < 0 or args.sample_ms < 10 or args.idle_seconds <= 0:
         parser.error("invalid benchmark settings")
     if not os.environ.get("WB_BENCH_KEY"):
@@ -515,7 +528,7 @@ def main():
          idle_seconds=args.idle_seconds, scope="native job and supplied bridge processes")
     with contextlib.ExitStack() as stack:
         meters, clients = {}, {}
-        for name, pid, port in zip(("go", "rust"), pids, ports):
+        for name, pid, port in bridges:
             meters[name] = stack.enter_context(contextlib.closing(ProcessMeter(pid)))
             meters[name].sample()
             clients[name] = Chat(port, args.timeout)

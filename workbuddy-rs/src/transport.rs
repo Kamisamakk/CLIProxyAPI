@@ -4,7 +4,11 @@ use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use http::{HeaderMap, HeaderValue};
 use serde_json::Value;
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -45,12 +49,10 @@ pub fn http_client(config: &Config) -> Result<reqwest::Client, &'static str> {
     builder.build().map_err(|_| "client initialization failed")
 }
 
-fn headers(account: &Account, cache: &str) -> Result<HeaderMap, Setup> {
+fn headers(account: &Account, cache: Option<&str>) -> Result<HeaderMap, Setup> {
     let mut h = HeaderMap::new();
     for (name, value) in [
         ("chatgpt-account-id", account.account.as_str()),
-        ("session_id", cache),
-        ("conversation_id", cache),
         ("originator", "workbuddy_rs"),
         (
             "user-agent",
@@ -62,6 +64,11 @@ fn headers(account: &Account, cache: &str) -> Result<HeaderMap, Setup> {
             HeaderValue::from_str(value).map_err(|_| Setup::Unavailable)?,
         );
     }
+    if let Some(key) = cache {
+        let id = HeaderValue::from_str(key).map_err(|_| Setup::Unavailable)?;
+        h.insert("session_id", id.clone());
+        h.insert("conversation_id", id);
+    }
     let mut bearer =
         HeaderValue::from_str(&format!("Bearer {}", account.token)).map_err(|_| Setup::Auth)?;
     bearer.set_sensitive(true);
@@ -69,7 +76,8 @@ fn headers(account: &Account, cache: &str) -> Result<HeaderMap, Setup> {
     Ok(h)
 }
 
-async fn dial(config: &Config, account: &Account, cache: &str) -> Result<Socket, Setup> {
+async fn dial(config: &Config, account: &Account, cache: Option<&str>) -> Result<Socket, Setup> {
+    let start = Instant::now();
     #[cfg(feature = "mock")]
     let (url, target) = (
         config.mock.as_str(),
@@ -102,6 +110,7 @@ async fn dial(config: &Config, account: &Account, cache: &str) -> Result<Socket,
             return Err(Setup::Unavailable);
         }
     }
+    let tunnel_ms = start.elapsed().as_millis();
     let mut req = url.into_client_request().map_err(|_| Setup::Unavailable)?;
     req.headers_mut().extend(headers(account, cache)?);
     req.headers_mut().insert(
@@ -113,7 +122,17 @@ async fn dial(config: &Config, account: &Account, cache: &str) -> Result<Socket,
         .max_frame_size(Some(LIMIT))
         .read_buffer_size(32768)
         .write_buffer_size(16384);
-    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(req, stream, Some(cfg), None)
+    static TLS: OnceLock<Option<native_tls::TlsConnector>> = OnceLock::new();
+    let tls = if url.starts_with("wss:") {
+        let connector = TLS
+            .get_or_init(|| native_tls::TlsConnector::new().ok())
+            .as_ref()
+            .ok_or(Setup::Unavailable)?;
+        Some(tokio_tungstenite::Connector::NativeTls(connector.clone()))
+    } else {
+        None
+    };
+    let (ws, _) = tokio_tungstenite::client_async_tls_with_config(req, stream, Some(cfg), tls)
         .await
         .map_err(|e| match e {
             tungstenite::Error::Http(r) => match r.status().as_u16() {
@@ -124,12 +143,126 @@ async fn dial(config: &Config, account: &Account, cache: &str) -> Result<Socket,
             tungstenite::Error::Io(_) => Setup::Http,
             _ => Setup::Unavailable,
         })?;
+    eprintln!(
+        "dial standby={} tunnel_ms={} handshake_ms={}",
+        cache.is_none(),
+        tunnel_ms,
+        start.elapsed().as_millis()
+    );
     Ok(ws)
 }
-pub async fn connect(config: &Config, a: &Account, key: &str) -> Result<Socket, Setup> {
+async fn connect(config: &Config, a: &Account, key: Option<&str>) -> Result<Socket, Setup> {
     tokio::time::timeout(Duration::from_secs(25), dial(config, a, key))
         .await
         .unwrap_or(Err(Setup::Http))
+}
+
+// Exactly one account-bound, never-used upgrade. A socket exits the slot
+// before any create. No session header, prompt, tool, or previous ID is
+// available to the dialer. Only the owning Session can reuse a used socket.
+struct Pending {
+    scope: crate::config::Hash,
+    born: Instant,
+    task: tokio::task::JoinHandle<Result<Socket, Setup>>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+const FRESH: Duration = Duration::from_secs(55);
+#[derive(Default)]
+struct Idle {
+    slot: Option<Pending>,
+    last: Option<Instant>,
+}
+pub struct Standby {
+    enabled: bool,
+    idle: Mutex<Idle>,
+}
+impl Standby {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            idle: Mutex::default(),
+        }
+    }
+    pub fn reap(&self) {
+        if let Ok(mut idle) = self.idle.lock()
+            && idle
+                .slot
+                .as_ref()
+                .is_some_and(|s| s.born.elapsed() >= FRESH)
+        {
+            idle.slot = None;
+        }
+    }
+    pub fn fill(&self, cfg: &std::sync::Arc<Config>, account: &Account) {
+        if !self.enabled {
+            return;
+        }
+        let Ok(mut idle) = self.idle.lock() else {
+            return;
+        };
+        if idle
+            .slot
+            .as_ref()
+            .is_some_and(|s| s.born.elapsed() < FRESH && s.scope == account.scope)
+            || idle
+                .last
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+        {
+            return;
+        }
+        let cfg = cfg.clone();
+        let a = account.clone();
+        let born = Instant::now();
+        idle.last = Some(born);
+        idle.slot = Some(Pending {
+            scope: a.scope,
+            born,
+            task: tokio::spawn(async move { connect(&cfg, &a, None).await }),
+        });
+    }
+    pub async fn checkout(
+        &self,
+        cfg: &Config,
+        account: &Account,
+        cache: &str,
+    ) -> Result<(Socket, &'static str), Setup> {
+        let pending = self.idle.lock().ok().and_then(|mut idle| {
+            if idle
+                .slot
+                .as_ref()
+                .is_some_and(|s| s.scope == account.scope && s.born.elapsed() < FRESH)
+            {
+                idle.slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some(mut p) = pending {
+            let status = if p.task.is_finished() {
+                "ready"
+            } else {
+                "joining"
+            };
+            match (&mut p.task).await {
+                Ok(Ok(mut ws)) => {
+                    if reusable(&mut ws) {
+                        return Ok((ws, status));
+                    }
+                }
+                Ok(Err(Setup::Auth)) => return Err(Setup::Auth),
+                // Only an unused handshake failed. A normal dial still has
+                // the per-request session headers the standby intentionally lacks.
+                _ => {}
+            }
+        }
+        connect(cfg, account, Some(cache))
+            .await
+            .map(|s| (s, "cold"))
+    }
 }
 
 // Retire an idle connection with unresolved data. It must never donate a
@@ -160,6 +293,7 @@ pub enum Upstream {
         offset: usize,
     },
 }
+
 impl Upstream {
     pub async fn send(mut socket: Socket, wire: &Value) -> Result<(Self, usize), &'static str> {
         let b = serde_json::to_string(wire).map_err(|_| "invalid_request")?;
@@ -192,7 +326,7 @@ impl Upstream {
         }
         let submission = client
             .post(HTTPS)
-            .headers(headers(account, key).map_err(|_| "invalid_headers")?)
+            .headers(headers(account, Some(key)).map_err(|_| "invalid_headers")?)
             .header("accept", "text/event-stream")
             .json(&wire)
             .send();
@@ -254,5 +388,41 @@ impl Upstream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    #[test]
+    fn speculative_headers_are_session_free() {
+        let a = Account {
+            scope: [1; 32],
+            token: "test".into(),
+            account: "test".into(),
+        };
+        let warm = headers(&a, None).unwrap();
+        let cold = headers(&a, Some("per-connection")).unwrap();
+        for key in ["session_id", "conversation_id"] {
+            assert!(!warm.contains_key(key));
+            assert_eq!(cold.get(key).unwrap(), "per-connection");
+        }
+        assert!(warm.get("authorization").unwrap().is_sensitive());
+    }
+
+    #[tokio::test]
+    async fn standby_expiry_cancels_unfinished_dial() {
+        let pool = Standby::new(true);
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        pool.idle.lock().unwrap().slot = Some(Pending {
+            scope: [1; 32],
+            born: Instant::now() - FRESH,
+            task,
+        });
+        pool.reap();
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+        assert!(pool.idle.lock().unwrap().slot.is_none());
     }
 }

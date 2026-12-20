@@ -7,9 +7,12 @@ use crate::{
 use http::HeaderMap;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex as Fifo, OwnedMutexGuard};
@@ -21,7 +24,28 @@ const MAX_SESSIONS: usize = 32;
 const WAITERS: usize = 8;
 const IDLE: Duration = Duration::from_secs(150);
 
-pub struct DeliveryDb(Database);
+pub struct DeliveryDb(Database, Mutex<HashSet<Hash>>, AtomicU64);
+
+// This lease covers the gap between lookup and durable commit, including
+// anonymous clients and canceled waiters on a still-running disk transaction.
+pub struct Reservation {
+    db: Arc<DeliveryDb>,
+    key: Hash,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.db.1.lock() {
+            pending.remove(&self.key);
+        }
+    }
+}
+impl Reservation {
+    pub async fn mark(self) -> Result<(), &'static str> {
+        tokio::task::spawn_blocking(move || self.db.record(&self.key, DeliveryDb::now()))
+            .await
+            .map_err(|_| "receipt_write")?
+    }
+}
 impl DeliveryDb {
     pub fn open(dir: &Path) -> Result<Self, &'static str> {
         std::fs::create_dir_all(dir).map_err(|_| "state_directory_unavailable")?;
@@ -32,7 +56,7 @@ impl DeliveryDb {
         let txn = db.begin_write().map_err(|_| "receipt_init")?;
         txn.open_table(RECEIPTS).map_err(|_| "receipt_init")?;
         txn.commit().map_err(|_| "receipt_init")?;
-        Ok(Self(db))
+        Ok(Self(db, Mutex::default(), AtomicU64::new(0)))
     }
     fn now() -> u64 {
         SystemTime::now()
@@ -60,10 +84,15 @@ impl DeliveryDb {
             {
                 return Err("tool_already_released");
             }
-            if table.len().map_err(|_| "receipt_read")? >= 128 {
+            // redb serializes writers. Avoid a full table walk on every
+            // delivery under load. Expired entries never count as a hit.
+            if now >= self.2.load(Ordering::Relaxed)
+                && table.len().map_err(|_| "receipt_read")? >= 128
+            {
                 table
                     .retain(|_, until| until > now)
                     .map_err(|_| "receipt_cleanup")?;
+                self.2.store(now.saturating_add(60), Ordering::Relaxed);
             }
             table
                 .insert(&k[..], now + RETENTION)
@@ -71,12 +100,72 @@ impl DeliveryDb {
         }
         tx.commit().map_err(|_| "receipt_write")
     }
-    pub async fn mark(self: &Arc<Self>, key: Hash) -> Result<(), &'static str> {
-        let db = self.clone();
-        tokio::task::spawn_blocking(move || db.record(&key, Self::now()))
-            .await
-            .map_err(|_| "receipt_write")?
+    pub fn reserve(
+        self: &Arc<Self>,
+        key: Hash,
+        legacy: Option<Hash>,
+    ) -> Result<Reservation, &'static str> {
+        if !self.1.lock().map_err(|_| "receipt_read")?.insert(key) {
+            return Err("request_in_flight");
+        }
+        let lease = Reservation {
+            db: self.clone(),
+            key,
+        };
+        if self.seen(&key)?
+            || (if let Some(old) = legacy {
+                self.seen(&old)?
+            } else {
+                false
+            })
+        {
+            return Err("tool_already_released");
+        }
+        Ok(lease)
     }
+}
+
+// The same WorkBuddy message ID spans several tool rounds. Hash the
+// structured history, not wire whitespace, stream flags or map insertion
+// order. Preserve array order and string bytes exactly.
+fn history_key(v: &serde_json::Value) -> Hash {
+    use sha2::{Digest, Sha256};
+    fn feed(h: &mut Sha256, v: &serde_json::Value) {
+        use serde_json::Value;
+        match v {
+            Value::Object(o) => {
+                h.update([1]);
+                h.update((o.len() as u64).to_le_bytes());
+                let mut entries: Vec<_> = o.iter().collect();
+                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                for (k, value) in entries {
+                    h.update((k.len() as u64).to_le_bytes());
+                    h.update(k.as_bytes());
+                    feed(h, value);
+                }
+            }
+            Value::Array(a) => {
+                h.update([2]);
+                h.update((a.len() as u64).to_le_bytes());
+                for value in a {
+                    feed(h, value)
+                }
+            }
+            Value::String(s) => {
+                h.update([3]);
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            _ => {
+                h.update([4]);
+                h.update(v.to_string().as_bytes());
+                h.update([0]);
+            }
+        }
+    }
+    let mut h = Sha256::new();
+    feed(&mut h, v);
+    h.finalize().into()
 }
 
 fn one<'a>(h: &'a HeaderMap, key: &str) -> Result<Option<&'a str>, &'static str> {
@@ -93,11 +182,10 @@ fn one<'a>(h: &'a HeaderMap, key: &str) -> Result<Option<&'a str>, &'static str>
 pub struct Identity {
     pub lane: Hash,
     pub cache: String,
-    pub receipt: Option<Hash>,
     pub persistent: bool,
 }
 impl Identity {
-    pub fn new(caller: &Hash, h: &HeaderMap, body: &[u8]) -> Result<Self, &'static str> {
+    pub fn new(caller: &Hash, h: &HeaderMap) -> Result<Self, &'static str> {
         let convo = one(h, "x-conversation-id")?.or(one(h, "x-session-id")?);
         // Missing conversation IDs must not turn into a shared global session.
         let anonymous = Uuid::new_v4().to_string();
@@ -110,29 +198,46 @@ impl Identity {
             session.as_bytes(),
         ]);
         let cache = Uuid::from_bytes(lane[..16].try_into().expect("digest length")).to_string();
-        let mut receipt = None;
+        Ok(Self {
+            lane,
+            cache,
+            persistent: convo.is_some(),
+        })
+    }
+    pub fn receipt(
+        &self,
+        caller: &Hash,
+        h: &HeaderMap,
+        body: &[u8],
+        messages: &serde_json::Value,
+    ) -> Result<Option<(Hash, Option<Hash>)>, &'static str> {
+        let scope = if self.persistent { &self.lane } else { caller };
         for k in [
             "idempotency-key",
             "x-conversation-message-id",
             "x-request-id",
+            "x-conversation-request-id",
         ] {
             if let Some(s) = one(h, k)? {
-                let scope = if convo.is_some() { &lane } else { caller };
-                receipt = Some(digest(&[
+                if k == "idempotency-key" {
+                    return Ok(Some((
+                        digest(&[scope, k.as_bytes(), s.as_bytes(), b""]),
+                        None,
+                    )));
+                }
+                let old = (k != "x-conversation-request-id")
+                    .then(|| digest(&[scope, k.as_bytes(), s.as_bytes(), body]));
+                let key = digest(&[
                     scope,
+                    b"history-v2",
                     k.as_bytes(),
                     s.as_bytes(),
-                    if k == "idempotency-key" { b"" } else { body },
-                ]));
-                break;
+                    &history_key(messages),
+                ]);
+                return Ok(Some((key, old)));
             }
         }
-        Ok(Self {
-            lane,
-            cache,
-            receipt,
-            persistent: convo.is_some(),
-        })
+        Ok(None)
     }
 }
 
@@ -175,9 +280,12 @@ impl Sessions {
         };
         let mut guard = session.lock_owned().await;
         if guard.idle_from.is_some_and(|t| t.elapsed() >= IDLE) {
-            guard.link = None
+            guard.link = None;
+            guard.idle_from = None;
         }
-        guard.idle_from = None;
+        // The guard itself pins this lane. Preserve the last successful
+        // timestamp on rejection (notably 409) so the 15s reaper cannot
+        // discard a live tool parent between a replay and its result.
         Ok(guard)
     }
     pub fn reap(&self) {
@@ -213,18 +321,84 @@ mod tests {
         std::fs::remove_file(dir.join("delivery.redb")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
+    #[tokio::test]
+    async fn concurrent_lease_cancels_cleanly_and_honors_legacy_receipts() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        {
+            let db = Arc::new(DeliveryDb::open(&dir).unwrap());
+            let a = [11; 32];
+            let b = [22; 32];
+            let active = db.reserve(a, None).unwrap();
+            assert!(matches!(db.reserve(a, None), Err("request_in_flight")));
+            drop(active);
+            db.reserve(a, None).unwrap().mark().await.unwrap();
+            assert!(matches!(db.reserve(a, None), Err("tool_already_released")));
+            assert!(matches!(
+                db.reserve(b, Some(a)),
+                Err("tool_already_released")
+            ));
+            drop(db.reserve(b, None).unwrap());
+        }
+        std::fs::remove_file(dir.join("delivery.redb")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn request_only_ids_and_anonymous_idempotency() {
+        let caller = [1; 32];
+        let mut h = HeaderMap::new();
+        h.insert("x-conversation-request-id", "req".parse().unwrap());
+        let a = Identity::new(&caller, &h).unwrap();
+        let b = Identity::new(&caller, &h).unwrap();
+        assert_ne!(a.lane, b.lane);
+        let req = serde_json::json!([{"role":"user","content":"hi"}]);
+        let r = |i: &Identity, h: &HeaderMap, m: &serde_json::Value| {
+            i.receipt(&caller, h, &[], m).unwrap().unwrap().0
+        };
+        assert_eq!(r(&a, &h, &req), r(&b, &h, &req));
+        assert_ne!(r(&a, &h, &req), r(&b, &h, &serde_json::json!([])));
+        h.insert("idempotency-key", "stable".parse().unwrap());
+        assert_eq!(r(&a, &h, &req), r(&b, &h, &serde_json::json!([])));
+    }
     #[test]
     fn session_scope() {
         let mut h = HeaderMap::new();
         h.insert("x-conversation-id", "thread".parse().unwrap());
         h.insert("x-conversation-message-id", "msg".parse().unwrap());
-        let a = Identity::new(&[1; 32], &h, b"one").unwrap();
-        let b = Identity::new(&[1; 32], &h, b"two").unwrap();
-        assert_ne!(a.receipt, b.receipt);
-        assert_eq!(a.lane, b.lane);
+        let a = Identity::new(&[1; 32], &h).unwrap();
+        let receipt = |s: &str| {
+            a.receipt(
+                &[1; 32],
+                &h,
+                s.as_bytes(),
+                &serde_json::from_str(s).unwrap(),
+            )
+            .unwrap()
+            .unwrap()
+            .0
+        };
+        assert_ne!(receipt("[1]"), receipt("[2]"));
+        assert_eq!(
+            receipt(r#"[{"a":1,"b":2}]"#),
+            receipt(r#"[{ "b":2, "a":1 }]"#)
+        );
         h.insert("x-agent-id", "child".parse().unwrap());
-        assert_ne!(a.lane, Identity::new(&[1; 32], &h, b"one").unwrap().lane);
-        assert_ne!(a.lane, Identity::new(&[2; 32], &h, b"one").unwrap().lane);
+        assert_ne!(a.lane, Identity::new(&[1; 32], &h).unwrap().lane);
+        assert_ne!(a.lane, Identity::new(&[2; 32], &h).unwrap().lane);
+    }
+    #[tokio::test]
+    async fn rejected_duplicate_does_not_erase_parent_lifetime() {
+        let sessions = Sessions::default();
+        let key = [8; 32];
+        let original = Instant::now();
+        sessions.enter(key).await.unwrap().idle_from = Some(original);
+        drop(sessions.enter(key).await.unwrap());
+        sessions.reap();
+        let mut next = sessions.enter(key).await.unwrap();
+        assert_eq!(next.idle_from, Some(original));
+        next.idle_from = Some(Instant::now() - IDLE);
+        drop(next);
+        sessions.reap();
+        assert!(sessions.0.lock().unwrap().is_empty());
     }
     #[tokio::test]
     async fn admission_preserves_order_on_cancel() {
