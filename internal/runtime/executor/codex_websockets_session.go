@@ -51,6 +51,7 @@ func (c *websocketConnectionCloser) Close() error {
 }
 
 type codexWebsocketSession struct {
+	wb                  *workBuddySocket // Non-nil only on leased WorkBuddy HTTP streams.
 	sessionInstructions helps.CodexInstructionChain
 	sessionID           string
 	ephemeral           bool

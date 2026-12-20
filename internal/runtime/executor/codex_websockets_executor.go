@@ -93,6 +93,9 @@ func (e *CodexAutoExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 	if e == nil || e.httpExec == nil || e.wsExec == nil {
 		return nil, fmt.Errorf("codex auto executor: executor is nil")
 	}
+	if id := e.workBuddyRoute(ctx, auth, req, opts); id != "" {
+		return e.wsExec.ExecuteStream(context.WithValue(ctx, workBuddyRouteKey{}, id), auth, req, opts)
+	}
 	if codexShouldUseWebsockets(ctx, auth, opts) {
 		return e.wsExec.ExecuteStream(ctx, auth, req, opts)
 	}

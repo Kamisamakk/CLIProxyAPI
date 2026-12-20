@@ -92,7 +92,7 @@ func writeCodexWebsocketMessage(sess *codexWebsocketSession, conn *websocket.Con
 // Only a request-owned socket can be closed to interrupt a blocked upload.
 // Once the write completes, the read loop handles cancellation itself.
 func writeCodexWebsocketRequest(ctx context.Context, sess *codexWebsocketSession, conn *websocket.Conn, closer *websocketConnectionCloser, payload []byte) error {
-	if sess == nil || !sess.ephemeral || cliproxyexecutor.DownstreamWebsocket(ctx) {
+	if sess == nil || (!sess.ephemeral && sess.wb == nil) || cliproxyexecutor.DownstreamWebsocket(ctx) {
 		return writeCodexWebsocketMessage(sess, conn, payload)
 	}
 	if err := ctx.Err(); err != nil {
