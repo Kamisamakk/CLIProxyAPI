@@ -26,6 +26,7 @@ const (
 	apiRequestKey                        = "API_REQUEST"
 	apiResponseKey                       = "API_RESPONSE"
 	apiWebsocketTimelineKey              = "API_WEBSOCKET_TIMELINE"
+	apiWebsocketBufferKey                = "API_WEBSOCKET_TIMELINE_BUFFER"
 	deferredAPIRequestBytesKey           = "DEFERRED_API_REQUEST_BYTES"
 	creditsUsedKey                       = "__antigravity_credits_used__"
 	maxDeferredAPIRequestBodyBytes       = logging.MaxDeferredAPIRequestBodyBytes
@@ -656,7 +657,8 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
 		return
 	}
 
-	builder := &strings.Builder{}
+	builder := &bytes.Buffer{}
+	builder.Grow(len(info.Body) + 512)
 	builder.WriteString(fmt.Sprintf("Timestamp: %s\n", time.Now().Format(time.RFC3339Nano)))
 	builder.WriteString("Event: api.websocket.request\n")
 	if info.URL != "" {
@@ -666,7 +668,7 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
 		builder.WriteString(fmt.Sprintf("Auth: %s\n", auth))
 	}
 	builder.WriteString("Headers:\n")
-	writeHeaders(builder, info.Headers)
+	writeHeadersTo(builder, info.Headers)
 	builder.WriteString("\nBody:\n")
 	if len(info.Body) > 0 {
 		builder.Write(info.Body)
@@ -675,7 +677,7 @@ func RecordAPIWebsocketRequest(ctx context.Context, cfg *config.Config, info Ups
 	}
 	builder.WriteString("\n")
 
-	appendAPIWebsocketTimeline(ginCtx, []byte(builder.String()))
+	appendAPIWebsocketTimeline(ginCtx, builder.Bytes())
 }
 
 // RecordAPIWebsocketHandshake stores the upstream websocket handshake response metadata.
@@ -764,13 +766,14 @@ func AppendAPIWebsocketResponse(ctx context.Context, cfg *config.Config, payload
 	}
 	markAPIResponseTimestamp(ginCtx)
 
-	builder := &strings.Builder{}
+	builder := &bytes.Buffer{}
+	builder.Grow(len(data) + 96)
 	builder.WriteString(fmt.Sprintf("Timestamp: %s\n", time.Now().Format(time.RFC3339Nano)))
 	builder.WriteString("Event: api.websocket.response\n")
 	builder.Write(data)
 	builder.WriteString("\n")
 
-	appendAPIWebsocketTimeline(ginCtx, []byte(builder.String()))
+	appendAPIWebsocketTimeline(ginCtx, builder.Bytes())
 }
 
 // AppendCodexAPIWebsocketResponse stores a codex upstream websocket response frame and merges any
@@ -980,6 +983,33 @@ func apiResponseSourceOrNil(ginCtx *gin.Context) *logging.FileBodySource {
 	return source
 }
 
+// HTTP clients with a WebSocket upstream have no file-backed timeline.
+// Keep append capacity private and publish only a read-only prefix to Gin.
+type apiWebsocketBuffer struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+var apiWebsocketBufferInit sync.Mutex
+
+func requestWebsocketBuffer(c *gin.Context) *apiWebsocketBuffer {
+	if value, _ := c.Get(apiWebsocketBufferKey); value != nil {
+		if b, ok := value.(*apiWebsocketBuffer); ok && b != nil {
+			return b
+		}
+	}
+	// Gin has no LoadOrStore. Serialize only initialization, never payload copies.
+	apiWebsocketBufferInit.Lock()
+	defer apiWebsocketBufferInit.Unlock()
+	value, _ := c.Get(apiWebsocketBufferKey)
+	if b, ok := value.(*apiWebsocketBuffer); ok && b != nil {
+		return b
+	}
+	b := new(apiWebsocketBuffer)
+	c.Set(apiWebsocketBufferKey, b)
+	return b
+}
+
 func appendAPIWebsocketTimeline(ginCtx *gin.Context, chunk []byte) {
 	if ginCtx == nil {
 		return
@@ -995,20 +1025,28 @@ func appendAPIWebsocketTimeline(ginCtx *gin.Context, chunk []byte) {
 			log.WithError(errAppend).Warn("failed to append api websocket timeline log part")
 		}
 	}
-	if existing, exists := ginCtx.Get(apiWebsocketTimelineKey); exists {
-		if existingBytes, ok := existing.([]byte); ok && len(existingBytes) > 0 {
-			combined := make([]byte, 0, len(existingBytes)+len(data)+2)
-			combined = append(combined, existingBytes...)
-			if !bytes.HasSuffix(existingBytes, []byte("\n")) {
-				combined = append(combined, '\n')
-			}
-			combined = append(combined, '\n')
-			combined = append(combined, data...)
-			ginCtx.Set(apiWebsocketTimelineKey, combined)
-			return
+	b := requestWebsocketBuffer(ginCtx)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	value, _ := ginCtx.Get(apiWebsocketTimelineKey)
+	prev, _ := value.([]byte)
+	if len(prev) == 0 {
+		// Leave room for replies without copying a large request on the next frame.
+		b.data = make([]byte, 0, len(data)+min(len(data)/8, 256<<10))
+	} else {
+		if len(prev) != len(b.data) || &prev[0] != &b.data[0] {
+			// A caller may seed a timeline or append to a copy of this Gin context.
+			b.data = bytes.Clone(prev)
 		}
+		if prev[len(prev)-1] != '\n' {
+			b.data = append(b.data, '\n')
+		}
+		b.data = append(b.data, '\n')
 	}
-	ginCtx.Set(apiWebsocketTimelineKey, bytes.Clone(data))
+	b.data = append(b.data, data...)
+	// Readers can clone an older snapshot during an append. Never rewrite the
+	// published prefix, or let their own appends reach the private tail.
+	ginCtx.Set(apiWebsocketTimelineKey, b.data[:len(b.data):len(b.data)])
 }
 
 func apiWebsocketTimelineSource(ginCtx *gin.Context) (*logging.FileBodySource, bool) {
