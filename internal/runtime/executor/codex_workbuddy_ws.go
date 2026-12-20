@@ -85,11 +85,12 @@ func (e *CodexAutoExecutor) workBuddyRoute(ctx context.Context, auth *cliproxyau
 // All fields are protected by the owning session's reqMu. Never retain a
 // request context or a translated prompt in the idle session.
 type workBuddySocket struct {
-	conn      *websocket.Conn
-	history   helps.WorkBuddyDelta
-	timer     *time.Timer
-	epoch     uint64
-	completed bool
+	conn        *websocket.Conn
+	history     helps.WorkBuddyDelta
+	inlineTools bool
+	timer       *time.Timer
+	epoch       uint64
+	completed   bool
 }
 
 // The owner runs a single turn. Concurrent branches bypass the socket and
@@ -168,17 +169,18 @@ func (e *CodexWebsocketsExecutor) releaseWorkBuddy(sess *codexWebsocketSession, 
 	wb.timer = time.AfterFunc(wbWSIdle, func() { store.expireWorkBuddy(sess, epoch) })
 }
 
-func (w *workBuddySocket) wire(conn *websocket.Conn, body []byte) ([]byte, string, bool) {
+func (w *workBuddySocket) wire(conn *websocket.Conn, body []byte) ([]byte, string, bool, helps.WorkBuddyTurn) {
 	reused := conn != nil && w.conn == conn
 	if !reused {
 		w.history.Reset()
 		w.conn = conn
 	}
-	if !reused || os.Getenv("CLIPROXY_WORKBUDDY_TRANSPORT") == "ws-full" {
-		return body, "full", reused
+	if os.Getenv("CLIPROXY_WORKBUDDY_TRANSPORT") == "ws-full" {
+		w.history.Reset()
 	}
-	wire, mode := w.history.Prepare(body)
-	return wire, mode, reused
+	wire, mode, turn := w.history.PrepareTurn(body)
+	wire, w.inlineTools = wbToolFrame(wire, mode != "full", reused && w.inlineTools)
+	return wire, mode, reused, turn
 }
 
 func wbMissingResponse(payload []byte) bool {

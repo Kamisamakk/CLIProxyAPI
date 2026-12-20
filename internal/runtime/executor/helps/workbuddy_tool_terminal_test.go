@@ -25,7 +25,8 @@ func TestWorkBuddyToolTerminalPrivateRepair(t *testing.T) {
 	}
 	var delta WorkBuddyDelta
 	delta.Complete(wbBody(wbInitial), repaired)
-	wbExpectDelta(t, &delta, wbBody(wbInitial, wbCallA, wbCallB, wbResultB, wbResultA), "tool_delta", "resp_1", wbResultB, wbResultA)
+	// Return the original call order, even when results completed in reverse.
+	wbExpectDelta(t, &delta, wbBody(wbInitial, wbCallA, wbCallB, wbResultB, wbResultA), "tool_delta", "resp_1", wbResultA, wbResultB)
 }
 
 func TestWorkBuddyToolTerminalNoRewrite(t *testing.T) {

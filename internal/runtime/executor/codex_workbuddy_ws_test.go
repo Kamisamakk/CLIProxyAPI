@@ -48,6 +48,7 @@ func workBuddyToolFrames() []string {
 
 func TestWorkBuddyWebsocketTools(t *testing.T) {
 	t.Setenv("CLIPROXY_WORKBUDDY_TRANSPORT", "")
+	t.Setenv("CLIPROXY_WORKBUDDY_TOOLS", "inline")
 	for _, tc := range []struct {
 		name          string
 		cancelSecond  bool
@@ -172,7 +173,9 @@ func TestWorkBuddyWebsocketTools(t *testing.T) {
 				return capture{}, ""
 			}
 			first, tools := send(ctx, "")
-			if ojson.GetBytes(first.body, "previous_response_id").Exists() || ojson.GetBytes(first.body, "input.#").Int() != 1 {
+			if ojson.GetBytes(first.body, "previous_response_id").Exists() || ojson.GetBytes(first.body, "input.#").Int() != 2 ||
+				ojson.GetBytes(first.body, "input.0.type").Str != "additional_tools" || ojson.GetBytes(first.body, "input.0.tools.0.name").Str != "lookup" ||
+				ojson.GetBytes(first.body, "tools").Exists() || !ojson.GetBytes(first.body, "parallel_tool_calls").Bool() {
 				t.Fatalf("first turn was not full: %s", first.body)
 			}
 			if !strings.Contains(tools, `"finish_reason":"tool_calls"`) ||
@@ -184,7 +187,7 @@ func TestWorkBuddyWebsocketTools(t *testing.T) {
 				t.Fatalf("second turn lost the connection or parent: %s", next.body)
 			}
 			items := ojson.GetBytes(next.body, "input").Array()
-			if len(items) != 2 {
+			if len(items) != 2 || ojson.GetBytes(next.body, "tools").Exists() {
 				t.Fatalf("expected only tool results: %s", next.body)
 			}
 			pending := map[string]string{"call_a": "A", "call_b": "B"}
@@ -200,7 +203,8 @@ func TestWorkBuddyWebsocketTools(t *testing.T) {
 					t.Fatal("expected only the second stream to be canceled")
 				}
 				restart, final := send(ctx, wbToolHistory)
-				if restart.socket == next.socket || ojson.GetBytes(restart.body, "previous_response_id").Exists() || ojson.GetBytes(restart.body, "input.#").Int() != 5 {
+				if restart.socket == next.socket || ojson.GetBytes(restart.body, "previous_response_id").Exists() || ojson.GetBytes(restart.body, "input.#").Int() != 6 ||
+					ojson.GetBytes(restart.body, "input.0.tools.0.name").Str != "lookup" {
 					t.Fatalf("canceled socket or incomplete history reused: %s", restart.body)
 				}
 				reply = final

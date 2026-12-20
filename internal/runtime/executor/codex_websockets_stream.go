@@ -240,10 +240,14 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		return nil, errBind
 	}
 	wbIncremental := false
+	var wbTurn helps.WorkBuddyTurn
+	wbInline := false
 	if wb != nil {
 		framing := time.Now()
 		wbStats.setup = framing.Sub(dialStarted)
-		wire, mode, reused := wb.wire(conn, clientBody)
+		wire, mode, reused, proof := wb.wire(conn, clientBody)
+		wbTurn, wbInline = proof, wb.inlineTools
+		wbStats.inlineTools = wbInline
 		wbIncremental = mode == "delta" || mode == "tool_delta"
 		wsReqBody = frameCodexWebsocketRequestBody(wire)
 		wsReqLog.Body = prepared.sessionInstructions.LogBody(wsReqBody)
@@ -401,7 +405,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		return e.streamCodexDuplex(ctx, auth, req, opts, sess, conn, readCh, input, prepared, reporter, effortUpdate, upstreamHeaders, unlockStreamSession), nil
 	}
 
-	buffering := wbIncremental || (e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering)
+	buffering := wbIncremental || wbInline || (e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering)
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time
 	var exhaustionLogged bool
@@ -523,11 +527,12 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
 
-			if wbIncremental && !sawOutputDelta && len(bufferedChunks) == 0 && len(outputItemsByIndex) == 0 && len(outputItemsFallback) == 0 && wbMissingResponse(payload) {
+			if (wbIncremental || wbInline) && !sawOutputDelta && len(bufferedChunks) == 0 && len(outputItemsByIndex) == 0 && len(outputItemsFallback) == 0 &&
+				((wbIncremental && wbMissingResponse(payload)) || (wbInline && wbToolsUnsupported(payload))) {
 				sess.clearActive(conn, readCh)
 				unlockStreamSession()
 				fellBackToHTTP = true
-				log.Infof("workbuddy-ws: mode=http reason=previous_response_not_found")
+				log.Infof("workbuddy-ws: mode=http reason=continuation_or_declaration_rejected")
 				return e.CodexExecutor.ExecuteStream(ctx, auth, req, opts)
 			}
 			if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
@@ -658,7 +663,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if eventType != "response.incomplete" {
 					if wb != nil {
-						wb.history.Complete(clientBody, helps.WorkBuddyToolTerminal(completedPayload, outputItemsByIndex, outputItemsFallback))
+						wb.history.CompleteTurn(wbTurn, helps.WorkBuddyToolTerminal(completedPayload, outputItemsByIndex, outputItemsFallback))
 						wb.completed = true
 					}
 					cacheCodexReasoningReplayFromCompleted(replayScope, completedPayload)
@@ -961,7 +966,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if eventType != "response.incomplete" {
 					if wb != nil {
-						wb.history.Complete(clientBody, helps.WorkBuddyToolTerminal(completedPayload, outputItemsByIndex, outputItemsFallback))
+						wb.history.CompleteTurn(wbTurn, helps.WorkBuddyToolTerminal(completedPayload, outputItemsByIndex, outputItemsFallback))
 						wb.completed = true
 					}
 					cacheCodexReasoningReplayFromCompleted(replayScope, completedPayload)
@@ -1115,6 +1120,9 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	wbID, _ := ctx.Value(workBuddyRouteKey{}).(string)
+	if wbID != "" && !hasPayloadRules && !instructionsResult.Exists() {
+		doc = wbShortInstructions(doc, req.Payload)
+	}
 	if !cliproxyexecutor.DownstreamWebsocket(ctx) && (codexHTTPToWebsocketsEnabled(auth) || wbID != "") {
 		normalizeCodexHTTPOptionsDoc(doc, true)
 	}

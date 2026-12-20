@@ -15,6 +15,17 @@ WorkBuddy 仍发送完整的 Chat Completions 历史。桥接只为可验证的 
 
 续接记录只保留响应 ID、计数和摘要。桥接核对完整历史前缀、可见输出以及工具定义、模型、推理档等非输入参数。工具调用按原 ID 分发给客户端，支持交错参数片段和乱序返回。仅在所有调用都恰好返回一次时进行工具增量续接。工具权限、执行及副作用仍由 WorkBuddy 管理。
 
+### 工具声明和输入开销
+
+在 `gpt-6.3-astra` 上，wb6 使用两条保守的适配规则。它们保留客户端的推理档位、并行选项和实际内容。
+
+- 对至少 8 KiB 的普通函数工具集合，完整帧在输入开头通过 `additional_tools` 声明。后续只有在连接、历史和所有非输入字段一致的情况下，才引用上一轮并省去重复声明。换工具、改参数或重连会完整重发。命名空间、延迟加载、混合工具或强制指定工具保持原接口。明确拒绝声明且尚无输出时，允许走完整 HTTP 后备路径。
+- 对小于 8 KiB 的普通函数工具集合，若只有一条开头的纯文本系统指令，长度不超过 4 KiB，且没有配置请求改写，则把它的原文放在 Responses 的 `instructions` 字段。已有指令、多条系统消息、开发者消息、具名消息及内容不匹配时保留原格式。该规则限于对应的 WorkBuddy WebSocket 流。
+
+批次内的异步结果先按调用 ID 配对，再以模型发出调用的顺序构造增量。桥接验证下一次历史使用的是客户端原始顺序。桥接不执行工具，也不主动重放已经发给客户端的调用。可设置进程变量 `CLIPROXY_WORKBUDDY_TOOLS=repeat` 关闭这两条适配规则，保留原来的逐轮工具声明。设为 `inline` 可在测试时强制尝试把小集合也放到首帧。普通并行函数工具没有强制启用要求关闭并行选项的 Lite 路由。
+
+追加历史的检查复用已验证的摘要。对紧跟在旧输入后的短增量，重新校验旧字节和前后设置，只解析新增项。布局变化和长增量使用完整解析。内存中的 WebSocket 日志采用请求独享的追加缓冲，发布给读取方的切片限制为当前长度，避免每帧重新复制旧内容。完整日志的开关和格式不变。
+
 如果上游明确报告上一条响应不存在，且此轮还没有可见输出或工具事件，桥接可以退回完整 HTTP 请求。写入或读取时断线且送达状态未知，桥接不主动重放。取消或未正常结束的轮次会关闭对应连接。
 
 进程环境变量 `CLIPROXY_WORKBUDDY_TRANSPORT` 留空即启用上述策略。设为 `ws-full` 可保留连接并逐轮发送完整历史，设为 `http` 可关闭此分支对 WorkBuddy 的自动 WebSocket 路由。原有显式上游协议配置仍按其规则执行。
@@ -38,8 +49,9 @@ WorkBuddy 发来的合法 `X-Conversation-Id` 可用于区分同一调用方的�
 
 ```sh
 go mod verify
-go test ./internal/runtime/executor/helps -run 'Test(WorkBuddy|NewUtlsHTTPClient|UtlsRoundTripper|FallbackRoundTripper)' -count=1
+go test ./internal/runtime/executor/helps -run 'Test(WorkBuddy|APIWebsocket|NewUtlsHTTPClient|UtlsRoundTripper|FallbackRoundTripper)' -count=1
 go test ./internal/runtime/executor -run '^Test(WorkBuddy|Codex(PromptCache|ExecutorCacheHelper|UpstreamCompression|Executor_Compress|CompressionContentEncoding))' -count=1
+go test ./internal/runtime/executor/helps -run '^$' -bench 'BenchmarkAPIWebsocketTimeline|BenchmarkWorkBuddyDelta' -benchmem -count=3
 go build -trimpath -o cli-proxy-api-wb ./cmd/server
 ```
 
@@ -56,7 +68,7 @@ upstream:
     upstream-request-compression-min-bytes: 16384
 ```
 
-在同一会话连续发送两个请求。应用日志中 `workbuddy-ws-timing` 或 `workbuddy-h2` 的 `reused=true` 表示复用成功。`full_bytes` 和 `frame_bytes` 分别为原始完整数据和实际构造的 WebSocket JSON 长度，均未计算网络压缩和协议开销。早期版本把后者称作 `wire_bytes`。
+在同一会话连续发送两个请求。应用日志中 `workbuddy-ws-timing` 或 `workbuddy-h2` 的 `reused=true` 表示复用成功。`inline_tools=true` 表示本轮将工具放入输入历史或已经从上轮继承。`full_bytes` 和 `frame_bytes` 分别为原始完整数据和实际构造的 WebSocket JSON 长度，均未计算网络压缩和协议开销。早期版本把后者称作 `wire_bytes`。
 
 | WebSocket 耗时字段 | 含义 |
 |---|---|

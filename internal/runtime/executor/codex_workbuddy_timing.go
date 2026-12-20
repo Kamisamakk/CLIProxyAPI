@@ -2,9 +2,10 @@ package executor
 
 import (
 	"context"
+	"time"
+
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
-	"time"
 )
 
 // Timings are per attempt. No token text, tool arguments or identities are kept.
@@ -15,6 +16,7 @@ type wbTurnStats struct {
 	event, output, text, tool    time.Time
 	mode                         string
 	reused                       bool
+	inlineTools                  bool
 	payloadSize, frameSize       int
 }
 
@@ -54,7 +56,7 @@ func (s *wbTurnStats) report(ctx context.Context, completed bool) {
 	if s == nil || s.sent.IsZero() {
 		return
 	}
-	helps.LogWithRequestID(ctx).Infof("workbuddy-ws-timing: mode=%s reused=%t completed=%t prepare_ms=%d setup_ms=%d frame_ms=%d write_ms=%d event_ms=%d output_ms=%d text_ms=%d tool_ms=%d total_ms=%d full_bytes=%d frame_bytes=%d",
-		s.mode, s.reused, completed, s.prepare.Milliseconds(), s.setup.Milliseconds(), s.frame.Milliseconds(), s.write.Milliseconds(),
+	helps.LogWithRequestID(ctx).Infof("workbuddy-ws-timing: mode=%s reused=%t completed=%t inline_tools=%t prepare_ms=%d setup_ms=%d frame_ms=%d write_ms=%d event_ms=%d output_ms=%d text_ms=%d tool_ms=%d total_ms=%d full_bytes=%d frame_bytes=%d",
+		s.mode, s.reused, completed, s.inlineTools, s.prepare.Milliseconds(), s.setup.Milliseconds(), s.frame.Milliseconds(), s.write.Milliseconds(),
 		wbElapsed(s.sent, s.event), wbElapsed(s.sent, s.output), wbElapsed(s.sent, s.text), wbElapsed(s.sent, s.tool), time.Since(s.started).Milliseconds(), s.payloadSize, s.frameSize)
 }

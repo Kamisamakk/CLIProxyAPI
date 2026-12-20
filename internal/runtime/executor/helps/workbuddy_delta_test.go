@@ -2,6 +2,7 @@ package helps
 
 import (
 	"bytes"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -35,6 +36,9 @@ func wbExpectFull(t *testing.T, d *WorkBuddyDelta, body []byte) {
 	if wire, mode := d.Prepare(body); mode != "full" || !bytes.Equal(wire, want) || !bytes.Equal(body, want) {
 		t.Fatalf("expected unchanged full request, got %s", mode)
 	}
+	if wire, mode, _ := d.PrepareTurn(body); mode != "full" || !bytes.Equal(wire, want) || !bytes.Equal(body, want) {
+		t.Fatal("the prepared path did not preserve the full request")
+	}
 }
 
 func wbExpectDelta(t *testing.T, d *WorkBuddyDelta, body []byte, mode, id string, tail ...string) {
@@ -43,6 +47,9 @@ func wbExpectDelta(t *testing.T, d *WorkBuddyDelta, body []byte, mode, id string
 	wire, got := d.Prepare(body)
 	if got != mode || !bytes.Equal(body, want) || !ojson.ValidBytes(wire) {
 		t.Fatalf("expected %s and immutable full body, got %s", mode, got)
+	}
+	if prepared, actual, turn := d.PrepareTurn(body); actual != mode || turn.count == 0 || !bytes.Equal(prepared, wire) {
+		t.Fatal("prepared path changed the incremental request")
 	}
 	if ojson.GetBytes(wire, "previous_response_id").Str != id || ojson.GetBytes(wire, "input").Raw != "["+strings.Join(tail, ",")+"]" {
 		t.Fatal("unexpected continuation ID or suffix")
@@ -89,8 +96,8 @@ func TestWorkBuddyDeltaParallelTools(t *testing.T) {
 	d.Complete(wbBody(wbInitial), wbTerminal(wbProgress, wbThought, first, wbCallB))
 	for _, results := range [][]string{{wbResultA, wbResultB}, {wbResultB, wbResultA}} {
 		full := wbBody(wbInitial, wbThought, wbCallA, wbCallB, results[0], results[1])
-		wbExpectDelta(t, &d, full, "tool_delta", "resp_1", results...)
-		wbExpectDelta(t, &d, wbBody(wbInitial, wbCallA, wbCallB, results[0], results[1]), "tool_delta", "resp_1", results...)
+		wbExpectDelta(t, &d, full, "tool_delta", "resp_1", wbResultA, wbResultB)
+		wbExpectDelta(t, &d, wbBody(wbInitial, wbCallA, wbCallB, results[0], results[1]), "tool_delta", "resp_1", wbResultA, wbResultB)
 	}
 	for _, batch := range [][]string{
 		{wbResultA}, {wbResultB, wbResultB}, {wbResultA, wbResultB, wbResultA}, {wbResultA, wbNext},
@@ -141,4 +148,129 @@ func TestWorkBuddyDeltaLongHistory(t *testing.T) {
 	first := strings.Replace(wbInitial, "first", strings.Repeat("A", 1<<20), 1)
 	d.Complete(wbBody(first), wbTerminal(wbCallA))
 	wbExpectDelta(t, &d, wbBody(first, wbCallA, wbResultA), "tool_delta", "resp_1", wbResultA)
+}
+
+func TestWorkBuddyDeltaValidatedSpans(t *testing.T) {
+	var d WorkBuddyDelta
+	d.Complete(wbBody(wbInitial), wbTerminal(wbFinal))
+	full := wbBody(wbInitial, wbAnswer, wbNext)
+	for _, changed := range []struct{ from, to string }{
+		{"same", "diff"}, {"first", "FIRST"}, {"high", "HIGH"},
+		{"next", "\xff"}, {"next", "unescaped\nnewline"},
+		{"next", "next\"},{}],\"extra\":true,\"input\":[{\"text\":\"next"},
+	} {
+		wbExpectFull(t, &d, bytes.Replace(full, []byte(changed.from), []byte(changed.to), 1))
+	}
+	// A large suffix takes the general parser and must seed the next turn too.
+	large := strings.Replace(wbNext, "next", strings.Repeat("a", 80<<10), 1)
+	body := wbBody(wbInitial, wbAnswer, large)
+	wbExpectDelta(t, &d, body, "delta", "resp_1", large)
+	_, _, turn := d.PrepareTurn(body)
+	d.CompleteTurn(turn, wbTerminal(wbFinal))
+	wbExpectDelta(t, &d, wbBody(wbInitial, wbAnswer, large, wbAnswer, wbNext), "delta", "resp_1", wbNext)
+}
+
+func TestWorkBuddyDeltaPreparedTurn(t *testing.T) {
+	var d WorkBuddyDelta
+	first := wbBody(wbInitial)
+	_, mode, turn := d.PrepareTurn(first)
+	if mode != "full" || turn.count == 0 {
+		t.Fatal("missing proof for first full request")
+	}
+	clear(first)
+	d.CompleteTurn(turn, wbTerminal(wbCallA, wbCallB))
+	second := wbBody(wbInitial, wbCallA, wbCallB, wbResultB, wbResultA)
+	want, _ := d.Prepare(second)
+	got, mode, turn := d.PrepareTurn(second)
+	if mode != "tool_delta" || !bytes.Equal(got, want) {
+		t.Fatal("prepared tool batch does not match legacy output")
+	}
+	clear(second)
+	d.CompleteTurn(turn, wbTerminal(wbFinal))
+	third := wbBody(wbInitial, wbCallA, wbCallB, wbResultB, wbResultA, wbAnswer, wbNext)
+	wbExpectDelta(t, &d, third, "delta", "resp_1", wbNext)
+	d.CompleteTurn(turn, wbTerminal(wbCallB))
+	if d.responseID != "" {
+		t.Fatal("repeated tool ID accepted")
+	}
+	d.CompleteTurn(turn, wbTerminal(wbFinal))
+	d.CompleteTurn(WorkBuddyTurn{}, wbTerminal(wbFinal))
+	wbExpectFull(t, &d, third)
+	d.CompleteTurn(turn, nil)
+	wbExpectFull(t, &d, third)
+}
+
+// The mutable cursor belongs to one simulated conversation. Each round
+// appends two tool results in reverse order to the previous completed turn.
+func BenchmarkWorkBuddyDelta(b *testing.B) {
+	const rounds = 4
+	var bodies, events [rounds + 1][]byte
+	tools := []byte(`"tools":[{"type":"function","name":"lookup","description":"` + strings.Repeat("tool definition ", 6400) + `"}]`)
+	history := []string{wbInitial}
+	line := strings.Repeat(`from module import object\n`, 480)
+	for i := 0; i < 128; i++ {
+		id := "history_" + strconv.Itoa(i)
+		history = append(history,
+			`{"type":"function_call","call_id":"`+id+`","name":"lookup","arguments":"{}"}`,
+			`{"type":"function_call_output","call_id":"`+id+`","output":"`+line+`"}`)
+	}
+	for n := range bodies {
+		bodies[n] = bytes.Replace(wbBody(history...), []byte(`"tools":[]`), tools, 1)
+		s := strconv.Itoa(n)
+		a := strings.Replace(wbCallA, `"a"`, `"a`+s+`"`, 1)
+		c := strings.Replace(wbCallB, `"b"`, `"b`+s+`"`, 1)
+		events[n] = bytes.Replace(wbTerminal(a, c), []byte("resp_1"), []byte("resp_"+s), 1)
+		history = append(history, a, c,
+			strings.Replace(wbResultB, `"b"`, `"b`+s+`"`, 1),
+			strings.Replace(wbResultA, `"a"`, `"a`+s+`"`, 1))
+	}
+	var initial WorkBuddyDelta
+	initial.Complete(bodies[0], events[0])
+	b.Run("Prepare", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(bodies[1])))
+		for b.Loop() {
+			if _, mode := initial.Prepare(bodies[1]); mode != "tool_delta" {
+				b.Fatal(mode)
+			}
+		}
+	})
+	b.Run("Complete", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(bodies[1])))
+		var d WorkBuddyDelta
+		for b.Loop() {
+			d.Complete(bodies[1], events[1])
+			if d.responseID == "" {
+				b.Fatal("lost proof")
+			}
+		}
+	})
+	b.Run("FourTurns", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(rounds * len(bodies[1])))
+		for b.Loop() {
+			d := initial
+			for i := 1; i <= rounds; i++ {
+				if _, mode := d.Prepare(bodies[i]); mode != "tool_delta" {
+					b.Fatal(mode)
+				}
+				d.Complete(bodies[i], events[i])
+			}
+		}
+	})
+	b.Run("FourPreparedTurns", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(rounds * len(bodies[1])))
+		for b.Loop() {
+			d := initial
+			for i := 1; i <= rounds; i++ {
+				_, mode, turn := d.PrepareTurn(bodies[i])
+				if mode != "tool_delta" {
+					b.Fatal(mode)
+				}
+				d.CompleteTurn(turn, events[i])
+			}
+		}
+	})
 }
