@@ -17,6 +17,7 @@ const ID: &str = "conflicting_response_identity";
 const TOOL: &str = "invalid_tool_call";
 const BATCH: &str = "invalid_tool_batch";
 const WRAPPER: &str = "workbuddy_batch";
+const COMPACT: &str = "wb_calls";
 
 #[derive(Debug, Default)]
 pub struct Step {
@@ -52,6 +53,7 @@ struct Item {
 pub struct Events {
     model: String,
     batch: bool,
+    compact: bool,
     allowed: HashSet<String>,
     previous: Option<String>,
     response_id: String,
@@ -104,8 +106,23 @@ fn bind(value: &mut String, new: &str) -> Checked<()> {
 }
 
 impl Events {
+    /// Enable the JSON tuple grammar for this create only. Never evaluate a
+    /// tool's input as source code or dispatch any tool from this decoder.
+    pub fn compact(mut self, enabled: bool) -> Self {
+        self.compact = enabled;
+        self
+    }
+
+    fn call_kind(&self) -> &'static str {
+        if self.compact {
+            "custom_tool_call"
+        } else {
+            "function_call"
+        }
+    }
+
     fn argument_limit(&self) -> usize {
-        if self.batch {
+        if self.batch || self.compact {
             // Allow framing overhead; each projected call must also fit by itself.
             (BATCH_LIMIT + 1) * MAX_ARGUMENT_BYTES
         } else {
@@ -117,6 +134,7 @@ impl Events {
         Self {
             model: model.into(),
             batch,
+            compact: false,
             allowed,
             previous: previous.map(str::to_owned),
             response_id: String::new(),
@@ -222,9 +240,16 @@ impl Events {
                     &mut step,
                 )?;
             }
-            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+            "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done" => {
                 self.generated = true;
-                let i = self.slot(&event, &Value::Null, "function_call", None)?;
+                let custom = kind.starts_with("response.custom_tool_call_input.");
+                if custom != self.compact {
+                    return Err(TOOL);
+                }
+                let i = self.slot(&event, &Value::Null, self.call_kind(), None)?;
                 let limit = self.argument_limit();
                 let item = &mut self.items[i];
                 if item.done || item.args_done {
@@ -242,7 +267,10 @@ impl Events {
                     item.arguments.push_str(delta);
                 } else {
                     item.args_done = true;
-                    item.confirm(string(&event, "arguments")?, limit)?;
+                    item.confirm(
+                        string(&event, if custom { "input" } else { "arguments" })?,
+                        limit,
+                    )?;
                 }
             }
             "response.output_text.delta"
@@ -276,9 +304,6 @@ impl Events {
                     self.emit(&mut step, text, true);
                 }
             }
-            "response.custom_tool_call_input.delta" | "response.custom_tool_call_input.done" => {
-                return Err(TOOL);
-            }
             _ => {
                 if kind.ends_with(".delta") {
                     self.generated = true
@@ -297,8 +322,18 @@ impl Events {
         kind: &str,
         ordinal: Option<usize>,
     ) -> Checked<usize> {
-        if !matches!(kind, "message" | "reasoning" | "function_call") {
+        if !matches!(kind, "message" | "reasoning") && kind != self.call_kind() {
             return Err(TOOL);
+        }
+        if kind == "custom_tool_call" {
+            for source in [event, item] {
+                if (!source["namespace"].is_null() && source["namespace"] != "functions")
+                    || (source.get("name").is_some() && source["name"] != COMPACT)
+                    || source.get("arguments").is_some()
+                {
+                    return Err(TOOL);
+                }
+            }
         }
         let index = number(event, "output_index")?;
         let id = pair(string(event, "item_id")?, string(item, "id")?)?;
@@ -337,6 +372,9 @@ impl Events {
         let i = match found {
             Some(n) => n,
             None => {
+                if kind == "custom_tool_call" && self.items.iter().any(|s| s.kind == kind) {
+                    return Err(BATCH);
+                }
                 if self.items.len() >= 512 {
                     return Err(INVALID);
                 }
@@ -386,12 +424,16 @@ impl Events {
             }
         }
         match s.kind.as_str() {
-            "function_call" => {
-                if item.get("namespace").is_some_and(|v| !v.is_null()) {
+            "function_call" | "custom_tool_call" => {
+                let custom = s.kind == "custom_tool_call";
+                if !custom && item.get("namespace").is_some_and(|v| !v.is_null()) {
                     return Err(TOOL);
                 }
                 bind(&mut s.name, string(item, "name")?)?;
-                s.confirm(string(item, "arguments")?, limit)?;
+                s.confirm(
+                    string(item, if custom { "input" } else { "arguments" })?,
+                    limit,
+                )?;
             }
             "message" => {
                 if !matches!(string(item, "role")?, "" | "assistant") {
@@ -474,12 +516,12 @@ impl Events {
             let kind = item["type"].as_str().ok_or(INVALID)?;
             let i = self.slot(&Value::Null, item, kind, Some(ordinal))?;
             self.set_item(i, item, false, true, step)?;
-            if kind == "function_call" {
+            if kind == self.call_kind() {
                 order.push(i)
             }
         }
         for (i, item) in self.items.iter().enumerate() {
-            if item.kind != "function_call" {
+            if item.kind != self.call_kind() {
                 continue;
             }
             if !item.confirmed
@@ -547,17 +589,21 @@ impl Events {
         if order.is_empty() {
             return Ok((calls, None));
         }
-        if !self.batch {
+        if !self.batch && !self.compact {
             if order.len() > MAX_CALLS {
                 return Err(TOOL);
             }
+            let mut seen = HashSet::new();
             for &i in order {
                 let item = &self.items[i];
                 if !self.allowed.contains(&item.name)
                     || item.name == WRAPPER
                     || item.call.len() > MAX_CALL_ID_BYTES
-                    || !parse(&item.arguments)?.is_object()
                 {
+                    return Err(TOOL);
+                }
+                let args = parse(&item.arguments)?;
+                if !args.is_object() || (order.len() > 1 && !seen.insert((&item.name, args))) {
                     return Err(TOOL);
                 }
                 calls.push(chat_call(&item.call, &item.name, &item.arguments));
@@ -568,12 +614,20 @@ impl Events {
             return Err(BATCH);
         }
         let outer = &self.items[order[0]];
-        if outer.name != WRAPPER {
+        let expected = if self.compact { COMPACT } else { WRAPPER };
+        if outer.name != expected {
             return Err(BATCH);
         }
         let body = parse(&outer.arguments)?;
-        let list = body["calls"].as_array().ok_or(BATCH)?;
-        if body.as_object().map(Map::len) != Some(1) || !(1..=BATCH_LIMIT).contains(&list.len()) {
+        let list = if self.compact {
+            body.as_array().ok_or(BATCH)?
+        } else {
+            if body.as_object().map(Map::len) != Some(1) {
+                return Err(BATCH);
+            }
+            body["calls"].as_array().ok_or(BATCH)?
+        };
+        if !(1..=BATCH_LIMIT).contains(&list.len()) {
             return Err(BATCH);
         }
         // Value equality ignores object key order but preserves array order.
@@ -581,10 +635,19 @@ impl Events {
         // every argument object a second time for duplicate detection.
         let mut seen = Vec::with_capacity(list.len());
         for (i, entry) in list.iter().enumerate() {
-            let name = entry["name"].as_str().ok_or(BATCH)?;
-            let args = &entry["arguments"];
-            if entry.as_object().map(Map::len) != Some(2)
-                || name == WRAPPER
+            let (name, args) = if self.compact {
+                let [name, args] = entry.as_array().ok_or(BATCH)?.as_slice() else {
+                    return Err(BATCH);
+                };
+                (name.as_str().ok_or(BATCH)?, args)
+            } else {
+                if entry.as_object().map(Map::len) != Some(2) {
+                    return Err(BATCH);
+                }
+                (entry["name"].as_str().ok_or(BATCH)?, &entry["arguments"])
+            };
+            if name == WRAPPER
+                || (self.compact && name == COMPACT)
                 || !self.allowed.contains(name)
                 || !args.is_object()
             {
@@ -820,6 +883,22 @@ mod tests {
     }
 
     #[test]
+    fn plain_duplicate_actions_with_distinct_ids_are_rejected_before_delivery() {
+        let mut e = stream(false);
+        let a = normal("a", r#"{"a":1,"b":{"x":"v","y":2}}"#);
+        let b = normal("b", r#" { "b": {"y": 2, "x":"\u0076"}, "a":1 } "#);
+        for (i, item) in [&a, &b].into_iter().enumerate() {
+            let step = consume(
+                &mut e,
+                json!({"type":"response.output_item.done","output_index":i,"item":item}),
+            );
+            assert!(step.chunks.is_empty() && step.done.is_none());
+        }
+        assert_eq!(e.push(&end(json!([a, b])).to_string()).unwrap_err(), TOOL);
+        assert!(e.push(&end(json!([])).to_string()).is_err());
+    }
+
+    #[test]
     fn concurrent_tools_commit_once_in_response_order() {
         let mut e = stream(false);
         let a = normal("a", r#"{"x":1}"#);
@@ -919,6 +998,171 @@ mod tests {
         let args = json!({"calls":[{"name":"lookup","arguments":{"text": large}}]});
         let terminal = end(json!([batch(&args.to_string())]));
         assert_eq!(e.push(&terminal.to_string()).unwrap_err(), BATCH);
+    }
+
+    fn compact_item(input: &str) -> Value {
+        json!({"type":"custom_tool_call","id":"ctc_a","name":"wb_calls","call_id":"outer",
+            "namespace":"functions","input":input,"status":"completed"})
+    }
+
+    #[test]
+    fn compact_stream_is_atomic_and_uses_stable_projection_ids() {
+        let mut e = stream(true).compact(true);
+        let raw = r#"[["lookup",{"key":"A"}],["lookup",{"key":"B"}]]"#;
+        let mut start = compact_item("");
+        start["status"] = json!("in_progress");
+        let mut chunks = Vec::new();
+        for frame in [
+            json!({"type":"response.output_item.added","output_index":0,"item":start}),
+            json!({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ctc_a","delta":&raw[..20]}),
+            json!({"type":"response.custom_tool_call_input.delta","call_id":"outer","delta":&raw[20..]}),
+            json!({"type":"response.custom_tool_call_input.done","item_id":"ctc_a","input":raw}),
+            json!({"type":"response.output_item.done","output_index":0,"item":compact_item(raw)}),
+        ] {
+            let step = consume(&mut e, frame);
+            assert!(step.done.is_none());
+            chunks.extend(step.chunks);
+        }
+        assert!(chunks.is_empty());
+        let step = consume(&mut e, end(json!([compact_item(raw)])));
+        assert_eq!(step.chunks.len(), 1);
+        assert_eq!(step.chunks[0]["choices"][0]["finish_reason"], "tool_calls");
+        let done = step.done.unwrap();
+        assert_eq!(done.outer_id.as_deref(), Some("outer"));
+        let calls = &done.assistant["tool_calls"];
+        assert_eq!(calls[0]["function"]["arguments"], r#"{"key":"A"}"#);
+        assert_eq!(calls[1]["function"]["arguments"], r#"{"key":"B"}"#);
+        assert_ne!(calls[0]["id"], calls[1]["id"]);
+        let mut legacy = batch(
+            r#"{"calls":[{"name":"lookup","arguments":{"key":"A"}},{"name":"lookup","arguments":{"key":"B"}}]}"#,
+        );
+        legacy["call_id"] = json!("outer");
+        let regular = consume(&mut stream(true), end(json!([legacy])))
+            .done
+            .unwrap();
+        assert_eq!(done.assistant, regular.assistant);
+        assert!(e.push(&end(json!([])).to_string()).is_err());
+    }
+
+    #[test]
+    fn compact_only_allows_a_single_custom_json_batch() {
+        let raw = r#"[["lookup",{}]]"#;
+        for namespace in [None, Some(Value::Null), Some(json!("functions"))] {
+            let mut item = compact_item(raw);
+            if let Some(ns) = namespace {
+                item["namespace"] = ns;
+            } else {
+                item.as_object_mut().unwrap().remove("namespace");
+            }
+            let done = consume(&mut stream(false).compact(true), end(json!([item])))
+                .done
+                .unwrap();
+            assert_eq!(
+                done.assistant["tool_calls"][0]["function"]["name"],
+                "lookup"
+            );
+        }
+        let item = compact_item(raw);
+        for enabled in [false, true] {
+            let mut e = stream(enabled).compact(false);
+            assert!(e.push(&end(json!([item])).to_string()).is_err());
+            let mut e = stream(enabled).compact(true);
+            assert!(
+                e.push(&end(json!([normal("a", "{}")])).to_string())
+                    .is_err()
+            );
+        }
+        for (field, v) in [
+            ("namespace", json!("unknown")),
+            ("name", json!("exec")),
+            ("arguments", json!("{}")),
+            ("namespace", json!("")),
+        ] {
+            let mut bad = item.clone();
+            bad[field] = v;
+            assert!(
+                stream(true)
+                    .compact(true)
+                    .push(&end(json!([bad])).to_string())
+                    .is_err()
+            );
+        }
+        let mut other = item.clone();
+        other["call_id"] = json!("second");
+        other["id"] = json!("ctc_b");
+        assert!(
+            stream(true)
+                .compact(true)
+                .push(&end(json!([item, other])).to_string())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn compact_rejects_executable_or_ambiguous_input_without_tool_release() {
+        let too_many = Value::Array(vec![json!(["lookup", {}]); BATCH_LIMIT + 1]).to_string();
+        for bad in [
+            "tools.lookup({})",
+            "return []",
+            r#"[["lookup",{}]]; text("x")"#,
+            r#"{"calls":[{"name":"lookup","arguments":{}}]}"#,
+            r#"[["lookup"]]"#,
+            r#"[["lookup",{},null]]"#,
+            r#"[["lookup","{}"]]"#,
+            r#"[["lookup",[]]]"#,
+            r#"[["unknown",{}]]"#,
+            r#"[["lookup",{"a":1,"\u0061":2}]]"#,
+            r#"[["lookup",{"a":1,"b":2}],["lookup",{"b":2,"a":1}]]"#,
+            "[]",
+            &too_many,
+        ] {
+            let mut e = stream(true).compact(true);
+            let s = consume(
+                &mut e,
+                json!({"type":"response.output_item.done","item":compact_item(bad)}),
+            );
+            assert!(s.chunks.is_empty());
+            assert!(
+                e.push(&end(json!([compact_item(bad)])).to_string())
+                    .is_err()
+            );
+            assert!(e.push(&end(json!([])).to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn compact_deltas_must_match_the_confirmed_outer_call() {
+        let raw = r#"[["lookup",{}]]"#;
+        for bad in [
+            json!({"type":"response.custom_tool_call_input.delta","output_index":0,"item_id":"ctc_b","delta":raw}),
+            json!({"type":"response.custom_tool_call_input.done","output_index":0,"call_id":"other","input":raw}),
+            json!({"type":"response.custom_tool_call_input.done","output_index":0,"input":"[]"}),
+            json!({"type":"response.custom_tool_call_input.delta","output_index":0,"namespace":"other","delta":"x"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":raw}),
+            end(json!([compact_item("[]")])),
+        ] {
+            let mut e = stream(true).compact(true);
+            consume(
+                &mut e,
+                json!({"type":"response.output_item.added","output_index":0,"item":compact_item("")}),
+            );
+            consume(
+                &mut e,
+                json!({"type":"response.custom_tool_call_input.delta","output_index":0,"delta":raw}),
+            );
+            assert!(e.push(&bad.to_string()).is_err());
+        }
+        let mut e = stream(true).compact(true);
+        consume(
+            &mut e,
+            json!({"type":"response.output_item.done","output_index":0,"item":compact_item(raw)}),
+        );
+        assert!(
+            e.push(
+                r#"{"type":"response.custom_tool_call_input.delta","output_index":0,"delta":"x"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

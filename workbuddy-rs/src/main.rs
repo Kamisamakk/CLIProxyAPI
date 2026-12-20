@@ -17,7 +17,7 @@ use axum::{
 use config::{Config, MODELS, digest};
 use events::Events;
 use futures_util::{StreamExt, stream as streams};
-use protocol::{History, Plan};
+use protocol::{History, Plan, ToolWire};
 use serde_json::{Value, json};
 use state::{DeliveryDb, Identity, Link, Session, Sessions};
 use std::{
@@ -32,6 +32,7 @@ use transport::{Setup, Upstream};
 struct App {
     config: Arc<Config>,
     standby: transport::Standby,
+    tool_wire: ToolWire,
     http: reqwest::Client,
     receipts: Arc<DeliveryDb>,
     sessions: Sessions,
@@ -262,7 +263,7 @@ impl Turn {
                 None => (History::default(), None, None),
             };
             let mut plan = history
-                .prepare(&self.req, &self.id.cache)
+                .prepare_for(&self.req, &self.id.cache, self.app.tool_wire)
                 .map_err(|_| "invalid_chat_request")?;
             let cache = plan.wire["prompt_cache_key"]
                 .as_str()
@@ -276,7 +277,8 @@ impl Turn {
                 plan.batch,
                 plan.allowed.clone(),
                 last.as_deref(),
-            );
+            )
+            .compact(plan.compact);
             let mut dial = "session";
             let waiting = Instant::now();
             if socket.is_none() {
@@ -415,9 +417,14 @@ impl Turn {
                             });
                             bytes = reply.to_string().into_bytes();
                         }
-                        eprintln!("turn transport={} mode={} reused={} batch={} frame_bytes={} submitted_ms={} output_ms={} total_ms={} calls={} dial={} wait_ms={} release_us={}",
+                        eprintln!("turn transport={} mode={} reused={} batch={} frame_bytes={} submitted_ms={} output_ms={} total_ms={} calls={} dial={} wait_ms={} release_us={} compact={} input_tokens={} cached_tokens={} output_tokens={} reasoning_tokens={}",
                             a.kind, a.plan.mode, a.reused, a.plan.batch, a.bytes, submitted, first.unwrap_or(0),
-                            self.started.elapsed().as_millis(), tools,a.dial,a.wait_ms,self.started.elapsed().as_micros()-checked);
+                            self.started.elapsed().as_millis(), tools,a.dial,a.wait_ms,self.started.elapsed().as_micros()-checked,
+                            a.plan.compact,
+                            step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["prompt_tokens"]),
+                            step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["prompt_tokens_details"]["cached_tokens"]),
+                            step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["completion_tokens"]),
+                            step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["completion_tokens_details"]["reasoning_tokens"]));
                         if self.id.persistent && let Upstream::Ws(socket) = a.upstream {
                             a.history.commit(a.plan, &end.response_id, &end.assistant, end.outer_id.as_deref());
                             self.session.link = Some(Link {
@@ -453,6 +460,12 @@ async fn start() -> Result<(), &'static str> {
     let http = transport::http_client(&config)?;
     let app = Arc::new(App {
         config,
+        tool_wire: match std::env::var("WB_RS_TOOL_PROTOCOL").as_deref() {
+            Ok("compact") | Err(std::env::VarError::NotPresent) => ToolWire::Compact,
+            Ok("typed") => ToolWire::Typed,
+            Ok("batch") => ToolWire::Batch,
+            _ => return Err("invalid WB_RS_TOOL_PROTOCOL"),
+        },
         standby: transport::Standby::new(enabled),
         receipts,
         http,

@@ -8,6 +8,12 @@ use std::io::{self, Write};
 type Fingerprint = [u8; 32];
 type Result<T> = std::result::Result<T, String>;
 const BATCH: &str = "workbuddy_batch";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolWire {
+    Batch,
+    Typed,
+    Compact,
+}
 pub(crate) const BATCH_LIMIT: usize = 16;
 pub(crate) const MAX_CALLS: usize = 64;
 pub(crate) const MAX_ARGUMENT_BYTES: usize = 1 << 20;
@@ -38,6 +44,7 @@ pub struct Plan {
     pub wire: Value,
     pub mode: &'static str,
     pub batch: bool,
+    pub compact: bool,
     pub allowed: HashSet<String>,
     serial: bool,
     required: bool,
@@ -137,25 +144,28 @@ fn string<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
 }
 
 impl History {
+    #[cfg(test)]
     pub fn prepare(&self, request: &Value, cache_key: &str) -> Result<Plan> {
+        self.prepare_for(request, cache_key, ToolWire::Batch)
+    }
+    pub fn prepare_for(
+        &self,
+        request: &Value,
+        cache_key: &str,
+        protocol: ToolWire,
+    ) -> Result<Plan> {
         let messages = request["messages"]
             .as_array()
             .filter(|m| !m.is_empty())
             .ok_or("missing Chat messages")?;
         let mut wire = request_options(request, cache_key)?;
         let tools = Tools::parse(request)?;
-        let mut hash = HashWriter::default();
-        let mut previous_prefix = None;
+        let (prefix, previous_prefix) = crate::state::continuation_keys(
+            messages,
+            self.previous.as_ref().map(|p| p.request.count),
+        );
         let mut historical_ids = HashSet::new();
-        for (i, msg) in messages.iter().enumerate() {
-            hash.add(msg)?;
-            if self
-                .previous
-                .as_ref()
-                .is_some_and(|p| p.request.count == i + 1)
-            {
-                previous_prefix = Some(hash.digest());
-            }
+        for msg in messages {
             if let Some(calls) = msg["tool_calls"].as_array() {
                 for call in calls {
                     if !historical_ids.insert(key(string(call, "id")?)) {
@@ -165,16 +175,25 @@ impl History {
             }
         }
         let mut options = HashWriter::default();
-        for (name, value) in request.as_object().ok_or("invalid Chat request")? {
-            if name != "messages" {
+        let mut fields: Vec<_> = request
+            .as_object()
+            .ok_or("invalid Chat request")?
+            .iter()
+            .collect();
+        fields.sort_unstable_by_key(|(name, _)| *name);
+        for (name, value) in fields {
+            // These are downstream-only presentation switches. They must
+            // never discard a verified model-side reasoning continuation.
+            if !matches!(name.as_str(), "messages" | "stream" | "stream_options") {
                 options.add(&Value::String(name.clone()))?;
                 options.add(value)?;
             }
         }
         options.add(&wire["prompt_cache_key"])?;
+        options.add(&json!(protocol as u8))?;
         let mut proof = Proof {
             options: options.digest(),
-            prefix: hash.digest(),
+            prefix,
             count: messages.len(),
             batch: tools.batch,
         };
@@ -184,7 +203,6 @@ impl History {
         if let Some(prev) = &self.previous
             && previous_prefix == Some(prev.request.prefix)
             && prev.request.options == proof.options
-            && prev.request.batch == proof.batch
             && messages.len() > prev.request.count + 1
         {
             let rest = &messages[prev.request.count..];
@@ -198,11 +216,24 @@ impl History {
                 } else if !prev.calls.is_empty() && tail.iter().all(|v| v["role"] == "tool") {
                     let results = ordered_results(tail, &prev.calls)?;
                     if let Some(outer) = &prev.outer_id {
-                        if results.iter().all(|v| v["output"].is_string()) {
-                            let values: Vec<_> = results.iter().map(|v| &v["output"]).collect();
+                        if let Some(values) =
+                            results.iter().map(batch_text).collect::<Option<Vec<_>>>()
+                        {
                             let encoded = serde_json::to_string(&values)
                                 .map_err(|_| "invalid batch output")?;
-                            input.push(json!({"type":"function_call_output","call_id":outer,"output":encoded}));
+                            let compact = protocol == ToolWire::Compact
+                                && !tools.allowed.contains("wb_calls");
+                            let kind = if compact {
+                                "custom_tool_call_output"
+                            } else {
+                                "function_call_output"
+                            };
+                            let output = if protocol == ToolWire::Batch {
+                                Value::String(encoded)
+                            } else {
+                                json!([{"type":"input_text","text":encoded}])
+                            };
+                            input.push(json!({"type":kind,"call_id":outer,"output":output}));
                             mode = "tool_delta";
                         } else {
                             // A multimodal result cannot be losslessly packed as a string.
@@ -215,9 +246,18 @@ impl History {
                 }
             }
             if mode != "full" {
+                proof.batch = prev.request.batch;
                 wire["previous_response_id"] = json!(prev.response_id);
             }
         }
+        // A full rebuild may contain individual Chat calls, but not the
+        // original wrapper or its parent. Declare the individual functions
+        // to match the recovered history instead of fabricating wrapper IDs.
+        if mode == "full" && !historical_ids.is_empty() {
+            proof.batch = false;
+        }
+        let compact =
+            proof.batch && protocol == ToolWire::Compact && !tools.allowed.contains("wb_calls");
         // An inherited batch already has its schema. Do not deep-copy it for
         // every tool result; the exact declaration is still in the options hash.
         let flat = if proof.batch && mode != "full" {
@@ -227,7 +267,7 @@ impl History {
         };
         // Match the stable Go bridge: only a small, ordinary tool set permits
         // moving a short initial system message out of the input sequence.
-        let hoist = !tools.batch
+        let hoist = !proof.batch
             && request["model"] == "gpt-6.3-astra"
             && !flat.is_empty()
             && tools.choice.as_ref().is_none_or(|choice| choice == "auto")
@@ -238,7 +278,14 @@ impl History {
         }
         if proof.batch {
             if mode == "full" {
-                input.insert(0, batch_declaration(flat));
+                input.insert(
+                    0,
+                    if compact {
+                        compact_declaration(flat)?
+                    } else {
+                        batch_declaration(flat)
+                    },
+                );
             }
             wire["parallel_tool_calls"] = json!(false);
             wire["tool_choice"] = json!("auto");
@@ -264,6 +311,7 @@ impl History {
             wire,
             mode,
             batch: proof.batch,
+            compact,
             serial: request["parallel_tool_calls"] == false,
             required: request["tool_choice"] == "required" || request["tool_choice"].is_object(),
             allowed: tools.allowed,
@@ -541,6 +589,22 @@ fn result_item(m: &Value) -> Result<Value> {
     Ok(json!({"type":"function_call_output","call_id":id,"output":output}))
 }
 
+// A single typed text part is equivalent to a Chat string. Never flatten
+// images, discard additional parts or coerce a JSON-looking result.
+fn batch_text(result: &Value) -> Option<&str> {
+    let output = &result["output"];
+    if let Some(text) = output.as_str() {
+        return Some(text);
+    }
+    let [part] = output.as_array()?.as_slice() else {
+        return None;
+    };
+    if part["type"] != "input_text" {
+        return None;
+    }
+    part["text"].as_str()
+}
+
 fn ordered_results(tail: &[Value], calls: &[Fingerprint]) -> Result<Vec<Value>> {
     if tail.len() != calls.len() {
         return Err("incomplete tool results".into());
@@ -566,9 +630,10 @@ fn ordered_results(tail: &[Value], calls: &[Fingerprint]) -> Result<Vec<Value>> 
 }
 
 fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
-    let mut pending = HashSet::new();
+    let mut pending = Vec::new();
+    let mut received = 0;
     let mut input = Vec::with_capacity(messages.len());
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
         let role = string(m, "role")?;
         if role != "tool" && !pending.is_empty() {
             return Err("incomplete tool batch".into());
@@ -580,16 +645,21 @@ fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
                 };
                 for item in items {
                     if item["type"] == "function_call" {
-                        pending.insert(key(string(&item, "call_id")?));
+                        pending.push(key(string(&item, "call_id")?));
                     }
                     input.push(item);
                 }
             }
             "tool" => {
-                if !pending.remove(&key(string(m, "tool_call_id")?)) {
+                if pending.is_empty() {
                     return Err("unexpected or duplicate tool result".into());
                 }
-                input.push(result_item(m)?);
+                received += 1;
+                if received == pending.len() {
+                    input.extend(ordered_results(&messages[i + 1 - received..=i], &pending)?);
+                    pending.clear();
+                    received = 0;
+                }
             }
             _ => input.push(message_item(m)?),
         }
@@ -741,6 +811,31 @@ fn embeddable(schema: &Value, depth: usize, budget: &mut usize) -> bool {
     })
 }
 
+// A declarative JSON-only custom tool. No evaluation, interpolation of
+// untrusted schemas into the grammar, or execution of model-written code.
+const PAIRS_GRAMMAR: &str = r#"start: "[" call ("," call)* "]"
+call: "[" STRING "," object "]"
+object: "{" (pair ("," pair)*)? "}"
+pair: STRING ":" value
+array: "[" (value ("," value)*)? "]"
+?value: STRING | NUMBER | object | array | "true" | "false" | "null"
+STRING: /"([^"\\\x00-\x1f]|\\.)*"/
+NUMBER: /-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/
+%ignore /[ \t\r\n]+/"#;
+fn compact_declaration(tools: Vec<Value>) -> Result<Value> {
+    let catalog = serde_json::to_string(&tools).map_err(|_| "invalid tool declaration")?;
+    let desc = format!(
+        "Request 1 to {BATCH_LIMIT} independent client tool calls in one JSON array of [name, arguments] pairs. Use one pair for dependent steps. Each arguments object must match its listed schema. Results arrive as a JSON array in call order. Client tools: {catalog}"
+    );
+    Ok(
+        json!({"type":"additional_tools","role":"developer","tools":[
+            {"type":"namespace","name":"functions","description":"WorkBuddy client tools.","tools":[
+                {"type":"custom","name":"wb_calls","description":desc,
+                 "format":{"type":"grammar","syntax":"lark","definition":PAIRS_GRAMMAR}}
+            ]}
+        ]}),
+    )
+}
 fn batch_declaration(tools: Vec<Value>) -> Value {
     let mut variants = Vec::with_capacity(tools.len());
     for mut tool in tools {
@@ -950,6 +1045,73 @@ mod tests {
         assert_eq!(h.prepare(&r, "cache").unwrap().mode, "full");
     }
 
+    #[test]
+    fn compact_continuation_is_bound_to_verified_history() {
+        let mut h = History::default();
+        let mut r = tools_request();
+        let plan = h.prepare_for(&r, "cache", ToolWire::Compact).unwrap();
+        assert!(plan.batch && plan.compact);
+        let spec = &plan.wire["input"][0]["tools"][0]["tools"][0];
+        assert_eq!(spec["format"]["syntax"], "lark");
+        assert_eq!(spec["name"], "wb_calls");
+        assert!(spec["description"].as_str().unwrap().contains("lookup"));
+        h.commit(plan, "resp_one", &assistant(), Some("outer"));
+        add_results(&mut r);
+        r["messages"][3]["content"] = json!([{"type":"text","text":"B"}]);
+        r["messages"][4]["content"] = json!("A\n\"19\"");
+        r["stream"] = json!(false);
+        r["stream_options"] = json!({"include_usage":false});
+        let plan = h.prepare_for(&r, "cache", ToolWire::Compact).unwrap();
+        assert_eq!(plan.mode, "tool_delta");
+        assert_eq!(plan.wire["previous_response_id"], "resp_one");
+        assert_eq!(plan.wire["input"].as_array().unwrap().len(), 1);
+        let item = &plan.wire["input"][0];
+        assert_eq!(item["type"], "custom_tool_call_output");
+        assert_eq!(item["call_id"], "outer");
+        let values: Value =
+            serde_json::from_str(item["output"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(values, json!(["A\n\"19\"", "B"]));
+        assert_eq!(
+            plan.wire["reasoning"],
+            json!({"effort":"max","summary":"auto","context":"all_turns"})
+        );
+        assert_eq!(plan.wire["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(plan.wire["service_tier"], "default");
+        let text = json!({"role":"assistant","content":"ok"});
+        h.commit(plan, "resp_two", &text, None);
+        r["messages"][2]["reasoning_content"] = json!("summary not for replay");
+        let messages = r["messages"].as_array_mut().unwrap();
+        messages.swap(3, 4);
+        messages.push(text);
+        messages.push(json!({"role":"user","content":"next"}));
+        let p = h.prepare_for(&r, "cache", ToolWire::Compact).unwrap();
+        assert_eq!(p.mode, "delta");
+        assert_eq!(p.wire["previous_response_id"], "resp_two");
+        assert!(!p.wire.to_string().contains("summary not for replay"));
+        r["messages"][3]["content"] = json!("changed");
+        let full = h.prepare_for(&r, "cache", ToolWire::Compact).unwrap();
+        assert_eq!(full.mode, "full");
+        assert!(!full.compact && !full.batch);
+        assert!(full.wire.get("previous_response_id").is_none());
+        assert!(full.wire["tools"].is_array());
+    }
+    #[test]
+    fn lost_parent_falls_back_to_consistent_real_calls() {
+        let (_, r) = batch_session();
+        let plan = History::default()
+            .prepare_for(&r, "cache", ToolWire::Compact)
+            .unwrap();
+        assert!(!plan.batch && !plan.compact);
+        assert!(plan.wire.get("previous_response_id").is_none());
+        let input = plan.wire["input"].as_array().unwrap();
+        let ids: Vec<_> = input
+            .iter()
+            .filter(|v| v["type"] == "function_call_output")
+            .map(|v| v["call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["call_a", "call_b"]);
+        assert_eq!(plan.wire["tools"][0]["name"], "lookup");
+    }
     #[test]
     fn edited_history_never_chains() {
         let (h, r) = batch_session();

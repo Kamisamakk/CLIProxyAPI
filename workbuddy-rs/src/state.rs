@@ -6,6 +6,8 @@ use crate::{
 };
 use http::HeaderMap;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -25,6 +27,7 @@ const WAITERS: usize = 8;
 const IDLE: Duration = Duration::from_secs(150);
 
 pub struct DeliveryDb(Database, Mutex<HashSet<Hash>>, AtomicU64);
+pub type ReceiptKeys = (Hash, Vec<Hash>);
 
 // This lease covers the gap between lookup and durable commit, including
 // anonymous clients and canceled waiters on a still-running disk transaction.
@@ -103,7 +106,7 @@ impl DeliveryDb {
     pub fn reserve(
         self: &Arc<Self>,
         key: Hash,
-        legacy: Option<Hash>,
+        legacy: impl IntoIterator<Item = Hash>,
     ) -> Result<Reservation, &'static str> {
         if !self.1.lock().map_err(|_| "receipt_read")?.insert(key) {
             return Err("request_in_flight");
@@ -112,60 +115,123 @@ impl DeliveryDb {
             db: self.clone(),
             key,
         };
-        if self.seen(&key)?
-            || (if let Some(old) = legacy {
-                self.seen(&old)?
-            } else {
-                false
-            })
-        {
-            return Err("tool_already_released");
+        for candidate in std::iter::once(key).chain(legacy) {
+            if self.seen(&candidate)? {
+                return Err("tool_already_released");
+            }
         }
         Ok(lease)
     }
 }
 
-// The same WorkBuddy message ID spans several tool rounds. Hash the
-// structured history, not wire whitespace, stream flags or map insertion
-// order. Preserve array order and string bytes exactly.
-fn history_key(v: &serde_json::Value) -> Hash {
-    use sha2::{Digest, Sha256};
-    fn feed(h: &mut Sha256, v: &serde_json::Value) {
-        use serde_json::Value;
-        match v {
-            Value::Object(o) => {
-                h.update([1]);
-                h.update((o.len() as u64).to_le_bytes());
-                let mut entries: Vec<_> = o.iter().collect();
-                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                for (k, value) in entries {
-                    h.update((k.len() as u64).to_le_bytes());
-                    h.update(k.as_bytes());
-                    feed(h, value);
-                }
-            }
-            Value::Array(a) => {
-                h.update([2]);
-                h.update((a.len() as u64).to_le_bytes());
-                for value in a {
-                    feed(h, value)
-                }
-            }
-            Value::String(s) => {
-                h.update([3]);
-                h.update((s.len() as u64).to_le_bytes());
-                h.update(s.as_bytes());
-            }
-            _ => {
-                h.update([4]);
-                h.update(v.to_string().as_bytes());
-                h.update([0]);
+// Match the 0.2.0 structured encoding. Only assistant *message* fields
+// can be omitted; keys inside results, schemas or user content are data.
+fn feed(h: &mut Sha256, v: &Value, omit_reasoning: bool) {
+    match v {
+        Value::Object(o) => {
+            h.update([1]);
+            let mut entries: Vec<_> = o
+                .iter()
+                .filter(|(k, _)| {
+                    !omit_reasoning || !matches!(k.as_str(), "reasoning" | "reasoning_content")
+                })
+                .collect();
+            h.update((entries.len() as u64).to_le_bytes());
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (k, value) in entries {
+                h.update((k.len() as u64).to_le_bytes());
+                h.update(k.as_bytes());
+                feed(h, value, false);
             }
         }
+        Value::Array(a) => {
+            h.update([2]);
+            h.update((a.len() as u64).to_le_bytes());
+            for value in a {
+                feed(h, value, false)
+            }
+        }
+        Value::String(s) => {
+            h.update([3]);
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        _ => {
+            h.update([4]);
+            h.update(v.to_string().as_bytes());
+            h.update([0]);
+        }
     }
+}
+
+// Return the canonical identity and, only if different, the original
+// history digest. Never clone a large transcript or sort an arbitrary array.
+fn history_keys(messages: &Value) -> (Hash, Option<Hash>) {
     let mut h = Sha256::new();
-    feed(&mut h, v);
-    h.finalize().into()
+    let Some(list) = messages.as_array() else {
+        feed(&mut h, messages, false);
+        return (h.finalize().into(), None);
+    };
+    h.update([2]);
+    h.update((list.len() as u64).to_le_bytes());
+    let (changed, _) = feed_list(&mut h, list, None);
+    let old = changed.then(|| {
+        let mut prev = Sha256::new();
+        feed(&mut prev, messages, false);
+        prev.finalize().into()
+    });
+    (h.finalize().into(), old)
+}
+
+// Hash only the history projected to the model. Prefix boundaries inside
+// a single contiguous group of results are deliberately not eligible.
+pub(crate) fn continuation_keys(list: &[Value], boundary: Option<usize>) -> (Hash, Option<Hash>) {
+    let mut sha = Sha256::new();
+    let (_, prefix) = feed_list(&mut sha, list, boundary);
+    (sha.finalize().into(), prefix)
+}
+
+fn feed_list(h: &mut Sha256, list: &[Value], boundary: Option<usize>) -> (bool, Option<Hash>) {
+    let mut prefix = None;
+    let mut changed = false;
+    let mut i = 0;
+    while i < list.len() {
+        if boundary == Some(i) {
+            prefix = Some(h.clone().finalize().into());
+        }
+        let m = &list[i];
+        if m["role"] != "tool" {
+            let drop_fields = m["role"] == "assistant"
+                && (m.get("reasoning").is_some() || m.get("reasoning_content").is_some());
+            changed |= drop_fields;
+            feed(h, m, drop_fields);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < list.len() && list[i]["role"] == "tool" {
+            i += 1;
+        }
+        let group = &list[start..i];
+        // Keep both the call ID and its result intact, reordering only the
+        // adjacent tool messages of a single batch for the receipt digest.
+        fn id(v: &Value) -> Option<&str> {
+            v["tool_call_id"].as_str()
+        }
+        if group.is_sorted_by(|a, b| id(a) <= id(b)) {
+            for result in group {
+                feed(h, result, false)
+            }
+        } else {
+            let mut refs: Vec<_> = group.iter().collect();
+            refs.sort_by(|a, b| id(a).cmp(&id(b)));
+            for result in refs {
+                feed(h, result, false)
+            }
+            changed = true;
+        }
+    }
+    (changed, prefix)
 }
 
 fn one<'a>(h: &'a HeaderMap, key: &str) -> Result<Option<&'a str>, &'static str> {
@@ -209,35 +275,55 @@ impl Identity {
         caller: &Hash,
         h: &HeaderMap,
         body: &[u8],
-        messages: &serde_json::Value,
-    ) -> Result<Option<(Hash, Option<Hash>)>, &'static str> {
+        messages: &Value,
+    ) -> Result<Option<ReceiptKeys>, &'static str> {
         let scope = if self.persistent { &self.lane } else { caller };
-        for k in [
-            "idempotency-key",
-            "x-conversation-message-id",
-            "x-request-id",
-            "x-conversation-request-id",
-        ] {
-            if let Some(s) = one(h, k)? {
-                if k == "idempotency-key" {
-                    return Ok(Some((
-                        digest(&[scope, k.as_bytes(), s.as_bytes(), b""]),
-                        None,
-                    )));
-                }
-                let old = (k != "x-conversation-request-id")
-                    .then(|| digest(&[scope, k.as_bytes(), s.as_bytes(), body]));
-                let key = digest(&[
-                    scope,
-                    b"history-v2",
-                    k.as_bytes(),
-                    s.as_bytes(),
-                    &history_key(messages),
-                ]);
-                return Ok(Some((key, old)));
-            }
+        const IDEM: &str = "idempotency-key";
+        const MESSAGE: &str = "x-conversation-message-id";
+        const REQUEST: &str = "x-conversation-request-id";
+        const TRACE: &str = "x-request-id";
+        if let Some(s) = one(h, IDEM)? {
+            return Ok(Some((
+                digest(&[scope, IDEM.as_bytes(), s.as_bytes(), b""]),
+                Vec::new(),
+            )));
         }
-        Ok(None)
+        let (current, prior) = if let Some(s) = one(h, MESSAGE)? {
+            ((MESSAGE, s), (MESSAGE, s))
+        } else {
+            // 0.2.0 used the transport request ID first. Keep checking its
+            // receipt on upgrades, but prefer the WorkBuddy ID on retries.
+            let trace = one(h, TRACE)?.map(|s| (TRACE, s));
+            let request = one(h, REQUEST)?.map(|s| (REQUEST, s));
+            let Some(now) = request.or(trace) else {
+                return Ok(None);
+            };
+            (now, trace.unwrap_or(now))
+        };
+        let (history, original) = history_keys(messages);
+        let keyed = |(name, id): (&str, &str), history: &Hash| {
+            digest(&[
+                scope,
+                b"history-v2",
+                name.as_bytes(),
+                id.as_bytes(),
+                history,
+            ])
+        };
+        let key = keyed(current, &history);
+        let mut legacy = Vec::with_capacity(2);
+        if prior != current || original.is_some() {
+            legacy.push(keyed(prior, original.as_ref().unwrap_or(&history)));
+        }
+        if prior.0 != REQUEST {
+            legacy.push(digest(&[
+                scope,
+                prior.0.as_bytes(),
+                prior.1.as_bytes(),
+                body,
+            ]));
+        }
+        Ok(Some((key, legacy)))
     }
 }
 
@@ -302,6 +388,99 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn semantic_receipt_only_normalizes_transport_artifacts() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-conversation-id", "lane".parse().unwrap());
+        headers.insert("x-conversation-message-id", "message".parse().unwrap());
+        let caller = [4; 32];
+        let lane = Identity::new(&caller, &headers).unwrap();
+        let primary = |m: &Value| lane.receipt(&caller, &headers, &[], m).unwrap().unwrap().0;
+        let history = json!([
+            {"role":"user","content":"request"},
+            {"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]},
+            {"role":"tool","tool_call_id":"b","content":"two"},
+            {"role":"tool","tool_call_id":"a","content":"one"},
+            {"role":"assistant","tool_calls":[{"id":"c"},{"id":"d"}]},
+            {"role":"tool","tool_call_id":"d","content":"four"},
+            {"role":"tool","tool_call_id":"c","content":"three"}
+        ]);
+        let key = primary(&history);
+        let mut retry = history.clone();
+        retry[1]["reasoning"] = json!("visible summary");
+        retry[4]["reasoning_content"] = json!("other summary");
+        retry.as_array_mut().unwrap().swap(2, 3);
+        retry.as_array_mut().unwrap().swap(5, 6);
+        assert_eq!(primary(&retry), key);
+        assert_eq!(history[2]["tool_call_id"], "b");
+
+        // Different IDs and values, the caller's tool order, and the
+        // boundary between two tool batches remain semantically significant.
+        let mut edited = history.clone();
+        edited[2]["tool_call_id"] = json!("another");
+        assert_ne!(primary(&edited), key);
+        edited[1]["tool_calls"][1]["id"] = json!("another");
+        assert_ne!(primary(&edited), key);
+        for (path, value) in [
+            ("/2/content", json!("updated")),
+            ("/1/tool_calls", json!([{"id":"b"},{"id":"a"}])),
+            ("/0/content", json!("other")),
+        ] {
+            let mut altered = history.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert_ne!(primary(&altered), key);
+        }
+        let mut crossed = history.clone();
+        crossed.as_array_mut().unwrap().swap(2, 5);
+        assert_ne!(primary(&crossed), key);
+        assert_ne!(
+            primary(&json!([{"role":"user","content":[{"reasoning":"a"}]}])),
+            primary(&json!([{"role":"user","content":[{"reasoning":"b"}]}]))
+        );
+        assert_ne!(
+            primary(&json!([{"role":"tool","tool_call_id":"a","content":[1,2]}])),
+            primary(&json!([{"role":"tool","tool_call_id":"a","content":[2,1]}]))
+        );
+    }
+
+    #[test]
+    fn receipt_prefers_stable_ids_and_reads_previous_formats() {
+        fn vector(hex: &str) -> Hash {
+            std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+        }
+        let caller = [9; 32];
+        let raw=br#"{"messages":[{"role":"assistant","content":"ok","reasoning":"abc"},{"role":"tool","tool_call_id":"b","content":"two"},{"role":"tool","tool_call_id":"a","content":"one"}]}"#;
+        let request: Value = serde_json::from_slice(raw).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", "trace".parse().unwrap());
+        headers.insert("x-conversation-request-id", "request".parse().unwrap());
+        let receipt = |h: &HeaderMap| {
+            Identity::new(&caller, h)
+                .unwrap()
+                .receipt(&caller, h, raw, &request["messages"])
+                .unwrap()
+                .unwrap()
+        };
+        let (key, legacy) = receipt(&headers);
+        // Fixed fixtures from the v1 byte-based and 0.2.0 structured encodings.
+        let v1 = vector("d273ebdb811ba08790c19ca04a3c87b9db3e659682f00f6d95b361c1ea77ed90");
+        let v2 = vector("43cf8054237b21d0e8e0788de6a201084ca2fa4c8cc3c4d37c77a1cf1009840e");
+        assert_eq!(legacy, vec![v2, v1]);
+        headers.insert("x-request-id", "retry".parse().unwrap());
+        assert_eq!(receipt(&headers).0, key);
+        headers.insert("x-conversation-message-id", "stable".parse().unwrap());
+        let message = receipt(&headers).0;
+        assert_ne!(message, key);
+        headers.insert("x-conversation-request-id", "fresh".parse().unwrap());
+        assert_eq!(receipt(&headers).0, message);
+        headers.insert("idempotency-key", "same".parse().unwrap());
+        let idem = receipt(&headers).0;
+        headers.insert("x-conversation-message-id", "changed".parse().unwrap());
+        assert_eq!(receipt(&headers).0, idem);
+        assert_ne!(idem, message);
+    }
     #[test]
     fn receipt_survives_restart() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -335,6 +514,10 @@ mod tests {
             assert!(matches!(db.reserve(a, None), Err("tool_already_released")));
             assert!(matches!(
                 db.reserve(b, Some(a)),
+                Err("tool_already_released")
+            ));
+            assert!(matches!(
+                db.reserve(b, [[33; 32], a]),
                 Err("tool_already_released")
             ));
             drop(db.reserve(b, None).unwrap());

@@ -200,6 +200,13 @@ class Native(tools.NativeTools):
     tool_mode = False
     meter = None
 
+    def _send(self, obj):
+        super()._send(obj)
+        if (self.tool_mode and getattr(self, "active", False)
+                and (obj.get("result") or {}).get("success") is True):
+            # Client-side handoff only. The app-server still assembles its WS request.
+            self.timing.returned()
+
     def rpc(self, method, params):
         # Bind only our dedicated process, before sending initialize.
         if method == "initialize":
@@ -220,6 +227,11 @@ class Native(tools.NativeTools):
         p = ev.get("params") or {}
         if self.tool_mode and getattr(self, "active", False) and p.get("threadId") == self.thread:
             method = ev.get("method")
+            if method == "thread/tokenUsage/updated":
+                usage = (p.get("tokenUsage") or {}).get("last") or {}
+                if usage.get("outputTokens"):
+                    self.timing.record_usage(usage.get("inputTokens"), usage.get("cachedInputTokens"),
+                                             usage.get("outputTokens"), usage.get("reasoningOutputTokens"))
             if method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta"):
                 self.timing.observe(at, p.get("delta"), method == "item/agentMessage/delta")
         return at, ev
@@ -243,6 +255,16 @@ class ToolTiming:
     def __init__(self):
         self.start = clock()
         self.first = self.text = None
+        self.last_return = self.after_text = self.last_usage = None
+
+    def returned(self):
+        self.last_return = clock()
+        self.after_text = None
+        self.last_usage = None
+
+    def record_usage(self, prompt, cached, output, reasoning):
+        if self.last_return is not None:
+            self.last_usage = dict(input=prompt, cached=cached, output=output, reasoning=reasoning)
 
     def observe(self, at, delta, text):
         if not isinstance(delta, str) or not delta.strip():
@@ -252,11 +274,19 @@ class ToolTiming:
             self.first = elapsed
         if text and self.text is None:
             self.text = elapsed
+        if text and self.last_return is not None and at >= self.last_return and self.after_text is None:
+            self.after_text = round((at - self.last_return) * 1000, 2)
 
     def complete(self, result):
         arrivals = (self.first, result["first_tool_ms"])
         result["first_delta_ms"] = min((t for t in arrivals if t is not None), default=None)
         result["first_text_ms"] = self.text
+        if self.last_return is not None:
+            result["handoff_to_text_ms"] = self.after_text
+            result["handoff_to_done_ms"] = round(result["total_ms"] - (self.last_return - self.start) * 1000, 2)
+            result["final_usage"] = self.last_usage
+        if result.get("call_gap_ms") is not None:
+            result["after_tools_ms"] = round(result["total_ms"] - result["first_tool_ms"] - result["call_gap_ms"], 2)
         return result
 
 
@@ -275,8 +305,13 @@ class ObservedStream:
         for line in self.response:
             at = clock()
             yield line
-            if self.timing.text is None and line.startswith(b"data:") and line[5:].strip().startswith(b"{"):
-                for choice in json.loads(line[5:]).get("choices", []):
+            if line.startswith(b"data:") and line[5:].strip().startswith(b"{"):
+                chunk = json.loads(line[5:])
+                u = chunk.get("usage")
+                if u:
+                    self.timing.record_usage(u.get("prompt_tokens"), (u.get("prompt_tokens_details") or {}).get("cached_tokens"),
+                                             u.get("completion_tokens"), (u.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+                for choice in chunk.get("choices", []):
                     delta = choice.get("delta") or {}
                     self.timing.observe(at, delta.get("reasoning_content"), False)
                     self.timing.observe(at, delta.get("content"), True)
@@ -285,7 +320,13 @@ class ObservedStream:
 class ObservedConnection:
     def __init__(self, connection, timing):
         self.connection, self.timing = connection, timing
-        self.request = connection.request
+        self.count = 0
+
+    def request(self, *args, **kwargs):
+        self.count += 1
+        if self.count > 1:
+            self.timing.returned()
+        self.connection.request(*args, **kwargs)
 
     def getresponse(self):
         return ObservedStream(self.connection.getresponse(), self.timing)
@@ -384,6 +425,8 @@ def summarize(rows, names):
     for name in names:
         for case in CASES:
             selected = [r for r in rows if r["client"] == name and r["case"] == case]
+            if not selected:
+                continue
             ok = [r for r in selected if r["exact"]]
             stats = dict(samples=len(selected), correct=len(ok),
                          failed=sum(r["status"] in ("failed", "setup_failed") for r in selected),
@@ -394,7 +437,7 @@ def summarize(rows, names):
                 stats["parallel_count"] = sum(r["parallel"] for r in ok)
             fields = ("first_delta_ms", "first_text_ms", "first_tool_ms", "total_ms",
                       "input_tokens", "cached_tokens", "output_tokens", "reasoning_tokens",
-                      "model_rounds", "calls")
+                      "model_rounds", "calls", "after_tools_ms", "handoff_to_text_ms", "handoff_to_done_ms")
             for key in fields:
                 if ok and all(r.get(key) is not None for r in ok):
                     values = [r[key] for r in ok]
@@ -413,7 +456,7 @@ def summarize(rows, names):
 
 def benchmark(clients, meters, args):
     interval = args.sample_ms / 1000
-    names = tuple(name for name in CLIENTS if name in clients)
+    names = tuple(name for name in (*CLIENTS, "control") if name in clients)
     for name in names:
         with Window(meters[name], interval) as idle:
             time.sleep(args.idle_seconds)
@@ -421,6 +464,8 @@ def benchmark(clients, meters, args):
     rows = []
     for group in range(1, args.groups + 1):
         for phase, tasks in enumerate(group_tasks(args.seed, group, args.rows)):
+            if getattr(args, "tools_only", False) and phase != 1:
+                continue
             start = (group - 1 + phase) % len(names)
             order = names[start:] + names[:start]
             for position, name in enumerate(order, 1):
@@ -455,6 +500,11 @@ def self_test():
         data = benchmark(clients, clients, args)
         pair = {"native": Mock(), "rust": Mock()}
         pair_data = benchmark(pair, pair, argparse.Namespace(**(vars(args) | {"groups": 4})))
+        control = pair | {"control": Mock()}
+        tools_data = benchmark(control, control, argparse.Namespace(**(vars(args) | {"tools_only": True})))
+        assert len(tools_data) == 9 and all(r["case"] == "tools" for r in tools_data)
+        for name in control:
+            assert sorted(r["position"] for r in tools_data if r["client"] == name) == [1, 2, 3]
         assert len(pair_data) == 24
         for name in pair:
             for case in CASES:
@@ -493,6 +543,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--go-pid", type=int)
     parser.add_argument("--rust-pid", type=int)
+    parser.add_argument("--tools-only", action="store_true", help="only paired lookup tasks, no extra text turns")
+    parser.add_argument("--control-pid", type=int, help="optional separate stock Rust process")
+    parser.add_argument("--control-port", type=int)
     parser.add_argument("--rust-only", action="store_true",
                         help="compare only the Rust endpoint with native Codex")
     parser.add_argument("--go-port", type=int, default=8317)
@@ -511,6 +564,10 @@ def main():
     if os.name != "nt":
         parser.error("this benchmark requires Windows")
     bridges = [("rust", args.rust_pid, args.rust_port)]
+    if args.control_pid is not None or args.control_port is not None:
+        if not args.control_pid or not args.control_port:
+            parser.error("both control port and PID are required")
+        bridges.append(("control", args.control_pid, args.control_port))
     if not args.rust_only:
         bridges.insert(0, ("go", args.go_pid, args.go_port))
     pids, ports = [s[1] for s in bridges], [s[2] for s in bridges]
@@ -525,7 +582,8 @@ def main():
     latency.EFFORT = "max"
     emit(event="config", model=latency.MODEL, effort=latency.EFFORT, tier=latency.TIER,
          groups=args.groups, rows=args.rows, seed=args.seed, sample_ms=args.sample_ms,
-         idle_seconds=args.idle_seconds, scope="native job and supplied bridge processes")
+         idle_seconds=args.idle_seconds, tools_only=args.tools_only,
+         scope="native job and supplied bridge processes")
     with contextlib.ExitStack() as stack:
         meters, clients = {}, {}
         for name, pid, port in bridges:
