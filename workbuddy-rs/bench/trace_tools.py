@@ -99,9 +99,14 @@ class Trace(local.Loopback):
         self.replayed_reasoning = 0
         self.mode = "unrecognized"
         self.custom_result = False
+        self.initial_ids = {}
 
     def describe(self, q, ws):
         items = q.get("input", [])
+        meta = q.get("client_metadata") or {}
+        ids = {k: meta.get(k) for k in ("thread_id", "session_id", "turn_id", "root_turn_id")}
+        if self.stage == 1:
+            self.initial_ids = ids
         cache = q.get("prompt_cache_key")
         if self.stage == 1:
             self.first_ws = ws
@@ -142,6 +147,9 @@ class Trace(local.Loopback):
         known = ("message", "additional_tools", "function_call", "function_call_output",
                  "custom_tool_call_output", "custom_tool_call", "reasoning", "configuration")
         local.emit("frame", client=self.name, stage=self.stage,
+                   input_json_bytes=len(json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode()),
+                   id_presence=[k for k in ids if ids[k]],
+                   id_continuity={k: bool(ids[k]) and self.initial_ids[k] == ids[k] for k in ids} if self.stage == 2 else None,
                    types=[safe(x.get("type"), known) for x in items],
                    roles=[safe(x.get("role"), ["user", "developer", "assistant", None]) for x in items],
                    synthetic_system_positions=[i for i, x in enumerate(items) if tools.SYSTEM in str(x)],
@@ -269,6 +277,22 @@ class Native(tools.NativeTools):
         return response
 
 
+class TypedReturn(http.client.HTTPConnection):
+    """Present the same two Chat results as reordered, single-part text blocks."""
+    def request(self, method, url, body=None, headers=None, **kwargs):
+        payload = json.loads(body)
+        messages = payload["messages"]
+        if messages[-1]["role"] == "tool":
+            pair = messages[-2:]
+            if not all(m["role"] == "tool" and isinstance(m["content"], str) for m in pair):
+                raise ValueError("unexpected results")
+            for m in pair:
+                m["content"] = [{"type": "text", "text": m["content"]}]
+            messages[-2:] = reversed(pair)
+            body = json.dumps(payload).encode()
+        return super().request(method, url, body, headers, **kwargs)
+
+
 def probe(name, args):
     trace = Trace(name, args.split)
     with tempfile.TemporaryDirectory(prefix="mock-tool-trace-") as path, contextlib.ExitStack() as stack:
@@ -280,7 +304,8 @@ def probe(name, args):
         if name == "rust":
             obj = local.launch("rust", args, Path(path) / "rust", port, stack, None)
             client = tools.ChatTools.__new__(tools.ChatTools)
-            client.conn = http.client.HTTPConnection(local.HOST, obj.port, timeout=10)
+            connection = TypedReturn if args.typed_return else http.client.HTTPConnection
+            client.conn = connection(local.HOST, obj.port, timeout=10)
             client.key = obj.key
             stack.callback(client.conn.close)
         else:
@@ -305,15 +330,17 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--rust-mock", type=Path)
     p.add_argument("--rows", type=int, default=20)
+    p.add_argument("--typed-return", action="store_true", help="return the same results as reversed typed text parts")
+    p.add_argument("--rust-only", action="store_true", help="skip the two native fixtures")
     p.add_argument("--split", action="store_true", help="emit the A/B results with two separate text calls in exec")
     p.add_argument("--require-custom", action="store_true", help="require wb_calls for the Rust test")
     args = p.parse_args()
-    if args.require_custom and not args.rust_mock:
-        p.error("--require-custom requires --rust-mock")
+    if (args.require_custom or args.rust_only or args.typed_return) and not args.rust_mock:
+        p.error("Rust checks require --rust-mock")
     base.EFFORT = "max"
     logging.getLogger("websockets.server").disabled = True
     passed = True
-    for name in ["native", "native-flat"] + (["rust"] if args.rust_mock else []):
+    for name in ([] if args.rust_only else ["native", "native-flat"]) + (["rust"] if args.rust_mock else []):
         try:
             passed &= probe(name, args)
         except Exception as exc:

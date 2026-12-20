@@ -461,8 +461,8 @@ async fn start() -> Result<(), &'static str> {
     let app = Arc::new(App {
         config,
         tool_wire: match std::env::var("WB_RS_TOOL_PROTOCOL").as_deref() {
-            Ok("compact") | Err(std::env::VarError::NotPresent) => ToolWire::Compact,
-            Ok("typed") => ToolWire::Typed,
+            Ok("compact") => ToolWire::Compact,
+            Ok("typed") | Err(std::env::VarError::NotPresent) => ToolWire::Typed,
             Ok("batch") => ToolWire::Batch,
             _ => return Err("invalid WB_RS_TOOL_PROTOCOL"),
         },

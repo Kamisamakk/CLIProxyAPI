@@ -26,6 +26,7 @@ pub struct History {
 }
 
 struct Anchor {
+    delivered_at: std::time::Instant,
     response_id: String,
     outer_id: Option<String>,
     request: Proof,
@@ -34,6 +35,7 @@ struct Anchor {
 }
 
 struct Proof {
+    turn: uuid::Uuid,
     options: Fingerprint,
     prefix: Fingerprint,
     count: usize,
@@ -192,6 +194,7 @@ impl History {
         options.add(&wire["prompt_cache_key"])?;
         options.add(&json!(protocol as u8))?;
         let mut proof = Proof {
+            turn: uuid::Uuid::new_v4(),
             options: options.digest(),
             prefix,
             count: messages.len(),
@@ -230,6 +233,14 @@ impl History {
                             };
                             let output = if protocol == ToolWire::Batch {
                                 Value::String(encoded)
+                            } else if compact {
+                                // Measure from Chat delivery to the correlated result.
+                                // Do not claim a shell ran or the actions succeeded.
+                                let elapsed = prev.delivered_at.elapsed().as_secs_f64();
+                                let header = format!(
+                                    "Tool results received\nWall time {elapsed:.1} seconds\nOutput:\n"
+                                );
+                                json!([{"type":"input_text","text":header},{"type":"input_text","text":encoded}])
                             } else {
                                 json!([{"type":"input_text","text":encoded}])
                             };
@@ -247,6 +258,9 @@ impl History {
             }
             if mode != "full" {
                 proof.batch = prev.request.batch;
+                if mode == "tool_delta" {
+                    proof.turn = prev.request.turn;
+                }
                 wire["previous_response_id"] = json!(prev.response_id);
             }
         }
@@ -283,7 +297,7 @@ impl History {
                     if compact {
                         compact_declaration(flat)?
                     } else {
-                        batch_declaration(flat)
+                        batch_declaration(flat, protocol == ToolWire::Typed)
                     },
                 );
             }
@@ -293,6 +307,16 @@ impl History {
             wire["text"] = json!({"verbosity":"low"});
             wire["client_metadata"] =
                 json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
+            if protocol == ToolWire::Typed {
+                // Bind the upstream request to this bridge's own scoped
+                // lane and logical turn, never to an incoming trace/header ID.
+                let turn = proof.turn.to_string();
+                let meta = &mut wire["client_metadata"];
+                meta["session_id"] = json!(cache_key);
+                meta["thread_id"] = json!(cache_key);
+                meta["turn_id"] = json!(turn);
+                meta["root_turn_id"] = json!(turn);
+            }
         } else {
             wire["instructions"] = if hoist {
                 messages[0]["content"].clone()
@@ -352,6 +376,7 @@ impl History {
             }
         }
         self.previous = Some(Anchor {
+            delivered_at: std::time::Instant::now(),
             response_id: response_id.to_owned(),
             outer_id: outer_id.map(str::to_owned),
             request: plan.proof,
@@ -836,7 +861,7 @@ fn compact_declaration(tools: Vec<Value>) -> Result<Value> {
         ]}),
     )
 }
-fn batch_declaration(tools: Vec<Value>) -> Value {
+fn batch_declaration(tools: Vec<Value>, typed: bool) -> Value {
     let mut variants = Vec::with_capacity(tools.len());
     for mut tool in tools {
         let mut item = json!({"type":"object","properties":{"name":{"type":"string","enum":[tool["name"]]}},
@@ -848,8 +873,13 @@ fn batch_declaration(tools: Vec<Value>) -> Value {
         item["properties"]["arguments"] = tool["parameters"].take();
         variants.push(item);
     }
+    let description = if typed {
+        "Group independent client tool calls in one batch. Wait for results before dependent calls. The output is a JSON array with one result per call in the same order."
+    } else {
+        BATCH_DESCRIPTION
+    };
     let mut declaration = json!({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":BATCH,
-        "description":BATCH_DESCRIPTION,"parameters":{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":BATCH_LIMIT}},
+        "description":description,"parameters":{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":BATCH_LIMIT}},
         "required":["calls"],"additionalProperties":false}}]});
     declaration["tools"][0]["parameters"]["properties"]["calls"]["items"] = if variants.len() == 1 {
         variants.remove(0)
@@ -1046,6 +1076,39 @@ mod tests {
     }
 
     #[test]
+    fn typed_turn_stays_bound_through_results_then_rotates() {
+        let mut r = tools_request();
+        let mut h = History::default();
+        let make = |h: &History, r: &Value| h.prepare_for(r, "isolated", ToolWire::Typed).unwrap();
+        let first = make(&h, &r);
+        let meta = first.wire["client_metadata"].clone();
+        assert_eq!(meta["thread_id"], "isolated");
+        assert_eq!(meta["root_turn_id"], meta["turn_id"]);
+        assert_ne!(
+            meta["turn_id"],
+            make(&h, &r).wire["client_metadata"]["turn_id"]
+        );
+        h.commit(first, "resp_first", &assistant(), Some("outer"));
+        add_results(&mut r);
+        let next = make(&h, &r);
+        assert_eq!(next.wire["client_metadata"], meta);
+        assert_eq!(
+            next.wire["input"],
+            json!([{"type":"function_call_output","call_id":"outer",
+            "output":[{"type":"input_text","text":r#"["A","B"]"#}]}])
+        );
+        let a = json!({"role":"assistant","content":"ok"});
+        h.commit(next, "resp_next", &a, None);
+        r["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend([a, json!({"role":"user","content":"next"})]);
+        let p = make(&h, &r);
+        assert_eq!(p.mode, "delta");
+        assert_ne!(meta["turn_id"], p.wire["client_metadata"]["turn_id"]);
+        assert_eq!(p.wire["previous_response_id"], "resp_next");
+    }
+    #[test]
     fn compact_continuation_is_bound_to_verified_history() {
         let mut h = History::default();
         let mut r = tools_request();
@@ -1068,8 +1131,14 @@ mod tests {
         let item = &plan.wire["input"][0];
         assert_eq!(item["type"], "custom_tool_call_output");
         assert_eq!(item["call_id"], "outer");
+        assert!(
+            item["output"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Tool results received\nWall time ")
+        );
         let values: Value =
-            serde_json::from_str(item["output"][0]["text"].as_str().unwrap()).unwrap();
+            serde_json::from_str(item["output"][1]["text"].as_str().unwrap()).unwrap();
         assert_eq!(values, json!(["A\n\"19\"", "B"]));
         assert_eq!(
             plan.wire["reasoning"],

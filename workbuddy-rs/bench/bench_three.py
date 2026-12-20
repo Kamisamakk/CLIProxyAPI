@@ -318,13 +318,27 @@ class ObservedStream:
 
 
 class ObservedConnection:
-    def __init__(self, connection, timing):
+    def __init__(self, connection, timing, typed_return=False):
         self.connection, self.timing = connection, timing
         self.count = 0
+        self.typed_return = typed_return
 
     def request(self, *args, **kwargs):
         self.count += 1
         if self.count > 1:
+            if self.typed_return:
+                method, url, body, headers = args
+                q = json.loads(body)
+                history = q["messages"]
+                first = len(history)
+                while first and history[first-1]["role"] == "tool":
+                    first -= 1
+                if first == len(history):
+                    raise ValueError("missing tool results")
+                for message in history[first:]:
+                    message["content"] = [{"type": "text", "text": message["content"]}]
+                history[first:] = reversed(history[first:])
+                args = method, url, json.dumps(q).encode(), headers
             self.timing.returned()
         self.connection.request(*args, **kwargs)
 
@@ -343,7 +357,7 @@ class Chat(tools.ChatTools):
 
     def lookup(self, messages):
         original, timing = self.conn, ToolTiming()
-        self.conn = ObservedConnection(original, timing)
+        self.conn = ObservedConnection(original, timing, getattr(self, "typed_return", False))
         try:
             return timing.complete(self.measure_tools(messages))
         finally:
@@ -544,6 +558,7 @@ def main():
     parser.add_argument("--go-pid", type=int)
     parser.add_argument("--rust-pid", type=int)
     parser.add_argument("--tools-only", action="store_true", help="only paired lookup tasks, no extra text turns")
+    parser.add_argument("--typed-return", action="store_true", help="send reordered single-part tool text to both Chat endpoints")
     parser.add_argument("--control-pid", type=int, help="optional separate stock Rust process")
     parser.add_argument("--control-port", type=int)
     parser.add_argument("--rust-only", action="store_true",
@@ -582,7 +597,7 @@ def main():
     latency.EFFORT = "max"
     emit(event="config", model=latency.MODEL, effort=latency.EFFORT, tier=latency.TIER,
          groups=args.groups, rows=args.rows, seed=args.seed, sample_ms=args.sample_ms,
-         idle_seconds=args.idle_seconds, tools_only=args.tools_only,
+         idle_seconds=args.idle_seconds, tools_only=args.tools_only, typed_return=args.typed_return,
          scope="native job and supplied bridge processes")
     with contextlib.ExitStack() as stack:
         meters, clients = {}, {}
@@ -590,6 +605,7 @@ def main():
             meters[name] = stack.enter_context(contextlib.closing(ProcessMeter(pid)))
             meters[name].sample()
             clients[name] = Chat(port, args.timeout)
+            clients[name].typed_return = args.typed_return
             if name == "go" and "WB_BENCH_GO_KEY" in os.environ:
                 clients[name].key = os.environ.pop("WB_BENCH_GO_KEY")
             stack.callback(clients[name].conn.close)

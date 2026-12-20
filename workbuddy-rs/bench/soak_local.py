@@ -65,6 +65,11 @@ def unpack(item):
     data = item["output"]
     typed = isinstance(data, list)
     if typed:
+        if len(data) == 2:
+            check(data[0].get("type") == "input_text" and
+                  re.fullmatch(r"Tool results received\nWall time [0-9]+\.[0-9] seconds\nOutput:\n",
+                               data[0].get("text", "")), "bad_result_type")
+            data = data[1:]
         check(len(data) == 1 and data[0].get("type") == "input_text", "bad_result_type")
         data = data[0]["text"]
     custom = item["type"] == "custom_tool_call_output"
