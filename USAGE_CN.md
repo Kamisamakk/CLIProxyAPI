@@ -2,6 +2,8 @@
 
 [首页](README_CN.md) · [三端对比报告](BENCHMARKS_CN.md) · [正式版](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest)
 
+[单进程架构](ARCHITECTURE_CN.md) · [本地调度与资源测量](bench/bench_local.py)
+
 ## 快速启动
 
 Windows x64 可下载[正式版压缩包](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest)，核对 SHA-256 后解压。启动前准备本机 CLIProxyAPI 格式的配置和已获授权的 Codex 登录文件。双击 `workbuddy-rs.exe` 或在 PowerShell 运行它，保持进程运行即可。发行包不包含账号、密钥、认证文件或会话数据库。
@@ -74,11 +76,10 @@ python -B bench/stress_local.py --clients rust --rust-mock $mock --sessions 8 --
 
 ### 三端线上对照
 
-此测试会消耗正常额度。使用可信的独立 Go wb8 和 Rust 1.1.0 对照进程，各自绑定不同回环端口，准备可执行的 Codex CLI。仅在测试进程中设定本机桥接密钥 `WB_BENCH_KEY`。如果 Go 使用不同的入口密钥，还可设置 `WB_BENCH_GO_KEY`。三端的上游账号需要事先对齐。不要在脚本、文档或提交中写入凭据。
+此测试会消耗正常额度。使用可信的独立 Go wb8 和 Rust 1.2.0 对照进程，各自绑定不同回环端口，准备可执行的 Codex CLI。仅在测试进程中设定本机桥接密钥 `WB_BENCH_KEY`。如果 Go 使用不同的入口密钥，还可设置 `WB_BENCH_GO_KEY`。三端的上游账号需要事先对齐。不要在脚本、文档或提交中写入凭据。
 
 ```powershell
-python -B bench/bench_three.py --native-timing --rust-pid <Rust进程号> --rust-port <Rust端口> --go-pid <Go进程号> --go-port <Go端口> --seed 26122282 --groups 3 --rows 1800 --sample-ms 40
-python -B bench/bench_three.py --native-timing --reverse-order --rust-pid <Rust进程号> --rust-port <Rust端口> --go-pid <Go进程号> --go-port <Go端口> --seed 26122298 --groups 3 --rows 1800 --sample-ms 40
+python -B bench/bench_three.py --native-timing --rust-pid <Rust进程号> --rust-port <Rust端口> --go-pid <Go进程号> --go-port <Go端口> --seed 26122375 --groups 3 --rows 1800 --sample-ms 40
 ```
 
 `--rust-only` 只比较 Rust 和原生，`--tools-only` 只测双工具任务。原生线程准备计时单列。工具测试结果必须包含两次独立查表，分别得到 19、23，最后答 42。桥接按同一批次判断并行，原生按动态工具的活动区间重叠判断。
@@ -86,3 +87,8 @@ python -B bench/bench_three.py --native-timing --reverse-order --rust-pid <Rust�
 原生计时只在专用进程内开启，按线程和轮次关联，输出不含真实标识。缺失、歧义或未匹配的计时记录会另行统计。工具后段和真实上游总时长的差值包含传输和测量边界差异。不要将累计 token 或引擎调用次数逐帧相加。
 
 [Go wb8 的源码](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next)单独维护。脚本只在明确选择 Go 对照时使用外部 Go 进程。原始的 Go 离线测试夹具可在[迁移前的基准脚本](https://github.com/Kamisamakk/CLIProxyAPI/blob/5f5e7d157ac5a0266a859ba6af30401c9c249a3c/workbuddy-rs/bench/stress_local.py)中查阅。
+
+
+## 跨版本检查
+
+将 1.1.0 和 1.2.0 分别编译为独立模拟程序。使用 `python -B bench/guard_local.py --rust-mock <1.2.0模拟程序> --previous-mock <1.1.0模拟程序> --idle --admission --routing --expiry --reaper --dial` 验证升级和回滚。两个进程轮流打开同一份临时防重库，不会操作生产收据。

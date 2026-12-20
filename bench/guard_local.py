@@ -343,6 +343,22 @@ def receipts(binary, tmp, key):
                in_flight_status=409, after_restart_status=409)
 
 
+def cross_version(previous, current, tmp, key):
+    # Both boots use the same disposable database. Never use a real login.
+    for label, writer, reader in (("upgrade", previous, current), ("rollback", current, previous)):
+        lane, message = str(uuid.uuid4()), str(uuid.uuid4())
+        request = json.loads(body(marker(7), tool=True))
+        with fixture(writer, tmp, key, "reaper") as (client, mock):
+            code, answer = client.tool_turn(request, lane, message)
+            check(code == 200 and answer["choices"][0]["finish_reason"] == "tool_calls"
+                  and len(mock.observed) == 1, "cross_version_not_written")
+        with fixture(reader, tmp, key, "restart") as (client, mock):
+            code, result = client.tool_turn(request, lane, message, reformat=True)
+            check(code == 409 and result["error"]["code"] == "tool_already_released"
+                  and not mock.observed, "cross_version_receipt_lost")
+        local.emit("cross_version", direction=label, passed=True, creates=1, retry_status=code)
+
+
 def reaper(client, mock):
     # The same user message spans the original tool call and the tool result.
     lane, message_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -606,6 +622,8 @@ def run(args):
         with fixture(binary, tmp, key, "order") as (client, mock):
             ordering(client, mock)
         receipts(binary, tmp, key)
+        if args.previous_mock:
+            cross_version(args.previous_mock.resolve(strict=True), binary, tmp, key)
         if args.idle:
             with fixture(binary, tmp, key, "idle") as (client, mock):
                 idle(client, mock)
@@ -633,6 +651,7 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust-mock", type=Path, required=True)
+    parser.add_argument("--previous-mock", type=Path, help="test receipt compatibility in both directions")
     parser.add_argument("--expiry", action="store_true", help="include a 56-second standby expiry test")
     parser.add_argument("--reaper", action="store_true", help="test a live parent across an idle sweep")
     parser.add_argument("--dial", action="store_true", help="compare delayed upgrades with and without preconnect")

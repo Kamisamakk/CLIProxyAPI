@@ -1,0 +1,92 @@
+//! Validate caller options and build the model-facing Responses request envelope.
+use super::{Result, identifier, only, string};
+use serde_json::{Value, json};
+
+pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value> {
+    if !only(
+        request,
+        &[
+            "model",
+            "messages",
+            "tools",
+            "tool_choice",
+            "stream",
+            "stream_options",
+            "parallel_tool_calls",
+            "store",
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "reasoning_effort",
+            "service_tier",
+            "prompt_cache_key",
+            "n",
+        ],
+    ) {
+        return Err("unsupported WorkBuddy Chat option".into());
+    }
+    let model = string(request, "model")?;
+    if !model.starts_with("gpt-") || !identifier(model) {
+        return Err("unsupported GPT model".into());
+    }
+    if request.get("n").is_some_and(|v| v != 1) || request.get("store").is_some_and(|v| v != false)
+    {
+        return Err("multiple choices and stored responses are unsupported".into());
+    }
+    if request.get("stream").is_some_and(|v| !v.is_boolean())
+        || request.get("stream_options").is_some_and(|v| {
+            !only(v, &["include_usage"]) || v.get("include_usage").is_some_and(|a| !a.is_boolean())
+        })
+    {
+        return Err("unsupported stream options".into());
+    }
+    if request.get("service_tier").is_some_and(|v| v != "default") {
+        return Err("only default service tier is supported".into());
+    }
+    let effort = match request.get("reasoning_effort") {
+        None => "medium",
+        Some(v) => v.as_str().ok_or("invalid reasoning effort")?,
+    };
+    if !matches!(
+        effort,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+    ) {
+        return Err("unsupported reasoning effort".into());
+    }
+    let key = match request.get("prompt_cache_key") {
+        Some(v) => v.as_str().ok_or("invalid prompt cache key")?,
+        None => cache_key,
+    };
+    if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+        return Err("invalid prompt cache key".into());
+    }
+    let parallel = request
+        .get("parallel_tool_calls")
+        .map_or(Some(true), Value::as_bool)
+        .ok_or("invalid parallel tool policy")?;
+    let mut out = json!({"type":"response.create","model":model,"stream":true,"store":false,"service_tier":"default",
+        "reasoning":{"effort":effort,"summary":"auto"},"include":["reasoning.encrypted_content"],
+        "prompt_cache_key":key});
+    if request["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        out["parallel_tool_calls"] = json!(parallel);
+    }
+    for k in ["max_completion_tokens", "max_tokens", "max_output_tokens"] {
+        if let Some(value) = request.get(k) {
+            let tokens = value
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("invalid completion token limit")?;
+            if out
+                .get("max_output_tokens")
+                .is_some_and(|old| old != tokens)
+            {
+                return Err("conflicting token limits".into());
+            }
+            out["max_output_tokens"] = json!(tokens);
+        }
+    }
+    Ok(out)
+}

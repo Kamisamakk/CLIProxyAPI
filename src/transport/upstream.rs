@@ -1,0 +1,128 @@
+//! Generation starts at send. No failure after submission can switch transports.
+use super::{LIMIT, Socket, dial::headers};
+use crate::config::Account;
+use bytes::{Bytes, BytesMut};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use std::{pin::Pin, time::Duration};
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+
+const HTTPS: &str = "https://chatgpt.com/backend-api/codex/responses";
+
+type Body = Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+pub enum Upstream {
+    Ws(Box<Socket>),
+    Http {
+        body: Body,
+        pending: BytesMut,
+        offset: usize,
+    },
+}
+
+impl Upstream {
+    pub fn encode(mut wire: Value, ws: bool) -> Result<String, &'static str> {
+        if !ws {
+            let map = wire.as_object_mut().ok_or("invalid_request")?;
+            map.remove("type");
+            if map.contains_key("previous_response_id") {
+                return Err("http_requires_full_history");
+            }
+        }
+        let b = serde_json::to_string(&wire).map_err(|_| "invalid_request")?;
+        if b.len() > LIMIT {
+            return Err("request_too_large");
+        }
+        Ok(b)
+    }
+
+    pub async fn send(mut socket: Socket, b: String) -> Result<(Self, usize), &'static str> {
+        let size = b.len();
+        let deadline = Duration::from_secs(15.max(size.div_ceil(128 << 10) as u64));
+        tokio::time::timeout(deadline, socket.inner.send(Message::Text(b.into())))
+            .await
+            .map_err(|_| "websocket_write_uncertain")?
+            .map_err(|_| "websocket_write_uncertain")?;
+        Ok((Self::Ws(Box::new(socket)), size))
+    }
+
+    pub async fn http(
+        client: &reqwest::Client,
+        account: &Account,
+        key: &str,
+        body: String,
+    ) -> Result<Self, &'static str> {
+        // Never send test credentials or traffic outside the loopback test origin.
+        if cfg!(feature = "mock") {
+            return Err("mock_dial_failed");
+        }
+        let submission = client
+            .post(HTTPS)
+            .headers(headers(account, Some(key)).map_err(|_| "invalid_headers")?)
+            .header("accept", "text/event-stream")
+            .header("content-type", "application/json")
+            .body(body)
+            .send();
+        let r = tokio::time::timeout(Duration::from_secs(300), submission)
+            .await
+            .map_err(|_| "http_write_uncertain")?
+            .map_err(|_| "http_write_uncertain")?;
+        if !r.status().is_success() {
+            return Err("upstream_http_rejected");
+        }
+        Ok(Self::Http {
+            body: Box::pin(r.bytes_stream()),
+            pending: BytesMut::with_capacity(16384),
+            offset: 0,
+        })
+    }
+
+    pub async fn next_frame(&mut self) -> Result<Utf8Bytes, &'static str> {
+        loop {
+            match self {
+                Self::Ws(socket) => match socket.inner.next().await {
+                    Some(Ok(Message::Text(frame))) => return Ok(frame),
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    _ => return Err("websocket_closed_or_invalid"),
+                },
+                Self::Http {
+                    body,
+                    pending,
+                    offset,
+                } => {
+                    if let Some(n) = pending[*offset..].iter().position(|b| *b == b'\n') {
+                        let end = *offset + n;
+                        let line = pending.split_to(end + 1).freeze();
+                        *offset = 0;
+                        let Some(data) = line[..end].strip_prefix(b"data:") else {
+                            continue;
+                        };
+                        // Slice the existing allocation for ordinary SSE lines.
+                        let data = line.slice_ref(data.trim_ascii());
+                        let frame = Utf8Bytes::try_from(data).map_err(|_| "invalid_response")?;
+                        let text = frame.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if text == "[DONE]" {
+                            return Err("missing_terminal");
+                        }
+                        // Preserve trim() semantics for non-ASCII whitespace.
+                        if text.len() != frame.len() {
+                            return Ok(Utf8Bytes::from(text));
+                        }
+                        return Ok(frame);
+                    }
+                    // A large event can span many network chunks. Never rescan
+                    // the already checked prefix or discard a partial UTF-8 codepoint.
+                    *offset = pending.len();
+                    match body.next().await {
+                        Some(Ok(chunk)) if chunk.len() <= LIMIT - pending.len() => {
+                            pending.extend_from_slice(&chunk)
+                        }
+                        _ => return Err("http_truncated_or_oversized"),
+                    }
+                }
+            }
+        }
+    }
+}
