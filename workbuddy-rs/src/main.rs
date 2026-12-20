@@ -1,6 +1,7 @@
 //! WorkBuddy-only local server. No inference requests on startup or health checks.
 mod config;
 mod events;
+mod metrics;
 mod protocol;
 mod state;
 mod transport;
@@ -9,7 +10,7 @@ use async_stream::stream;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, FromRequest, Request, State},
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -37,6 +38,9 @@ struct App {
     receipts: Arc<DeliveryDb>,
     sessions: Sessions,
     admission: Arc<Semaphore>,
+    upload: Duration,
+    rejected: state::Rejected,
+    stats: metrics::ToolStats,
 }
 
 type Shared = Arc<App>;
@@ -47,6 +51,8 @@ fn error_body(code: &str) -> Value {
 fn failure(code: Failure) -> Response {
     let status = match code {
         "unauthorized" => 401,
+        "upload_timeout" => 408,
+        "invalid_upload" => 400,
         "tool_already_released"
         | "request_in_flight"
         | "websocket_write_uncertain"
@@ -86,13 +92,26 @@ async fn models(State(app): State<Shared>, h: HeaderMap) -> Response {
     Json(json!({"object":"list","data":data})).into_response()
 }
 
+async fn stats(State(app): State<Shared>, h: HeaderMap) -> Response {
+    let Some(caller) = app.config.authorize(&h) else {
+        return failure("unauthorized");
+    };
+    (
+        [("cache-control", "no-store")],
+        Json(app.stats.snapshot(&caller)),
+    )
+        .into_response()
+}
+
 impl App {
     async fn accounts(&self) -> Result<Vec<config::Account>, Failure> {
         let cfg = self.config.clone();
-        tokio::task::spawn_blocking(move || cfg.accounts())
+        let mut choices = tokio::task::spawn_blocking(move || cfg.accounts())
             .await
             .map_err(|_| "no_access")?
-            .map_err(|_| "no_access")
+            .map_err(|_| "no_access")?;
+        self.rejected.rank(&mut choices);
+        Ok(choices)
     }
 }
 struct Turn {
@@ -105,6 +124,77 @@ struct Turn {
     stream: bool,
     model: String,
     started: Instant,
+    queued_ms: u128,
+    heavy: bool,
+    tool_caller: Option<config::Hash>,
+}
+
+const MAX_BODY: usize = 32 << 20;
+const UNIT: usize = 256 << 10;
+// Claim capacity before collecting a declared body. Unframed uploads
+// grow their reservation before each append, without blocking other lanes.
+async fn upload(
+    request: Request,
+    budget: Arc<Semaphore>,
+) -> Result<(Bytes, OwnedSemaphorePermit), Failure> {
+    let size = request
+        .headers()
+        .get("content-length")
+        .map(|h| {
+            h.to_str()
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or("invalid_upload")
+        })
+        .transpose()?;
+    if size.is_some_and(|n| n > MAX_BODY) {
+        return Err("request_too_large");
+    }
+    let reserve = |n: usize| {
+        budget
+            .clone()
+            .try_acquire_many_owned(n as u32)
+            .map_err(|_| "busy")
+    };
+    let mut permit = reserve(size.unwrap_or(0).max(UNIT))?;
+    let mut stream = request.into_body().into_data_stream();
+    let mut data = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "invalid_upload")?;
+        let n = data.len().saturating_add(chunk.len());
+        if n > MAX_BODY {
+            return Err("request_too_large");
+        }
+        if size.is_some_and(|len| n > len) {
+            return Err("invalid_upload");
+        }
+        if n > permit.num_permits() {
+            permit.merge(reserve(n.next_multiple_of(UNIT) - permit.num_permits())?);
+        }
+        if data.is_empty() && size == Some(n) && n > 0 {
+            // HTTP/1 framing enforces Content-Length. Still verify EOF.
+            if stream.next().await.is_some() {
+                return Err("invalid_upload");
+            }
+            return Ok((chunk, permit));
+        }
+        if data.is_empty() {
+            data.reserve(size.unwrap_or(n));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if size.is_some_and(|n| n != data.len()) {
+        return Err("invalid_upload");
+    }
+    Ok((data.freeze(), permit))
+}
+
+fn prepare_cpu<T>(heavy: bool, work: impl FnOnce() -> T) -> T {
+    if heavy {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
 }
 
 async fn chat(State(app): State<Shared>, request: Request) -> Response {
@@ -122,19 +212,18 @@ async fn chat(State(app): State<Shared>, request: Request) -> Response {
         Ok(v) => v,
         Err(e) => return failure(e),
     };
+    let queued_ms = started.elapsed().as_millis();
     let headers = request.headers().clone();
-    let body = match Bytes::from_request(request, &app).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
-    };
-    let Ok(capacity) = app
-        .admission
-        .clone()
-        .try_acquire_many_owned(body.len().max(256 * 1024) as u32)
-    else {
-        return failure("busy");
-    };
-    let req = match events::parse(std::str::from_utf8(&body).unwrap_or("")) {
+    let (body, capacity) =
+        match tokio::time::timeout(app.upload, upload(request, app.admission.clone())).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return failure(e),
+            Err(_) => return failure("upload_timeout"),
+        };
+    let heavy = body.len() >= UNIT;
+    let req = match prepare_cpu(heavy, || {
+        events::parse(std::str::from_utf8(&body).unwrap_or(""))
+    }) {
         Ok(v) => v,
         Err(_) => return failure("invalid_json"),
     };
@@ -149,7 +238,9 @@ async fn chat(State(app): State<Shared>, request: Request) -> Response {
         return failure("default_tier_only");
     }
     let streaming = req["stream"].as_bool().unwrap_or(false);
-    let lease = match id.receipt(&caller, &headers, &body, &req["messages"]) {
+    let lease = match prepare_cpu(heavy, || {
+        id.receipt(&caller, &headers, &body, &req["messages"])
+    }) {
         Ok(Some((key, legacy))) => match app.receipts.reserve(key, legacy) {
             Ok(r) => Some(r),
             Err(e) => return failure(e),
@@ -158,8 +249,14 @@ async fn chat(State(app): State<Shared>, request: Request) -> Response {
         Err(e) => return failure(e),
     };
     drop(body);
+    let tool_caller = req["messages"]
+        .as_array()
+        .and_then(|a| a.last())
+        .filter(|m| m["role"] == "tool")
+        .map(|_| caller);
     let turn = Turn {
         app,
+        tool_caller,
         lease,
         req,
         id,
@@ -168,6 +265,8 @@ async fn chat(State(app): State<Shared>, request: Request) -> Response {
         stream: streaming,
         model,
         started,
+        heavy,
+        queued_ms,
     };
     let mut output = Box::pin(turn.output());
     match output.next().await {
@@ -221,11 +320,7 @@ impl Turn {
     async fn begin(&mut self, retry: Option<config::Hash>) -> Result<Attempt, Failure> {
         let cfg = &self.app.config;
         let mut accounts = self.app.accounts().await?;
-        let mut old = if retry.is_some() {
-            None
-        } else {
-            self.session.link.take()
-        };
+        let live = self.session.link.as_ref();
         // A canceled future owns (and therefore drops) its in-flight socket.
         // Put it back in the session only after a verified terminal event.
         let route_for = |a: &config::Account| {
@@ -240,7 +335,7 @@ impl Turn {
         };
         // A healthy connection selected after a login rejection stays attached
         // only while its exact credential revision is still present.
-        if let Some(live) = &old
+        if let Some(live) = live
             && let Some(i) = accounts.iter().position(|a| route_for(a) == live.route)
         {
             accounts[..=i].rotate_right(1);
@@ -250,21 +345,37 @@ impl Turn {
         }
         for a in accounts {
             let route = route_for(&a);
-            let mut link = old.take().filter(|l| l.route == route);
-            if link
+            // Validate the next submission without consuming the last verified
+            // link. A local 422, including partial tool results, cannot erase
+            // the parent or its routing state. Never carry a delta to a new WS.
+            let eligible = self
+                .session
+                .link
                 .as_mut()
-                .is_some_and(|l| !transport::reusable(&mut l.socket))
-            {
-                link = None;
-            }
-            let reused = link.is_some();
-            let (mut history, last, mut socket) = match link {
-                Some(l) => (l.history, Some(l.last_id), Some(l.socket)),
-                None => (History::default(), None, None),
+                .filter(|l| retry.is_none() && l.route == route);
+            let empty = History::default();
+            let prepare = |h: &History| {
+                prepare_cpu(self.heavy, || {
+                    h.prepare_for(&self.req, &self.id.cache, self.app.tool_wire)
+                })
+                .map_err(|_| "invalid_chat_request")
             };
-            let mut plan = history
-                .prepare_for(&self.req, &self.id.cache, self.app.tool_wire)
-                .map_err(|_| "invalid_chat_request")?;
+            let mut plan = prepare(eligible.as_ref().map_or(&empty, |l| &l.history))?;
+            let can_resume = eligible.is_some();
+            let (mut history, last, mut socket) =
+                match self.session.link.take().filter(|_| can_resume) {
+                    Some(l) => match l.socket.resume().await {
+                        Some(s) => (l.history, Some(l.last_id), Some(s)),
+                        None => {
+                            // Even a full plan carries a commit guard tied to
+                            // the previous socket. Rebuild its anchor too.
+                            plan = prepare(&empty)?;
+                            (empty, None, None)
+                        }
+                    },
+                    None => (empty, None, None),
+                };
+            let reused = socket.is_some();
             let cache = plan.wire["prompt_cache_key"]
                 .as_str()
                 .unwrap_or(&self.id.cache)
@@ -292,7 +403,10 @@ impl Turn {
                         socket = Some(s);
                         dial = mode;
                     }
-                    Err(Setup::Auth) => continue,
+                    Err(Setup::Auth) => {
+                        self.app.rejected.mark(a.scope);
+                        continue;
+                    }
                     Err(Setup::Http) => {
                         dial = "fallback";
                     }
@@ -315,7 +429,8 @@ impl Turn {
                     wire["client_metadata"]["x-codex-ws-stream-request-start-ms"] =
                         json!(now.as_millis().to_string());
                 }
-                let (upstream, len) = Upstream::send(socket, &wire).await?;
+                let (upstream, len) =
+                    Upstream::send(socket, &wire, self.heavy && plan.mode == "full").await?;
                 self.app.standby.fill(cfg, &a, &self.model);
                 (upstream, len, "ws")
             } else {
@@ -450,14 +565,21 @@ impl Turn {
                             step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["prompt_tokens_details"]["cached_tokens"]),
                             step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["completion_tokens"]),
                             step.chunks.last().map_or(&Value::Null,|v| &v["usage"]["completion_tokens_details"]["reasoning_tokens"]));
+                        if let Some(caller)=self.tool_caller{
+                            self.app.stats.observe(caller,metrics::Sample{
+                                delta:a.plan.mode=="tool_delta",queued_ms:self.queued_ms as u64,
+                                submitted_ms:submitted as u64,total_ms:self.started.elapsed().as_millis() as u64,
+                                server_ms:a.events.timing["server_timing_total_ms"].as_f64().map(|n|n.round() as u64)
+                            });
+                        }
                         if a.kind=="ws" {
-                            eprintln!("timing {}",json!({"mode":a.plan.mode,"first_frame_ms":first_frame,"created_ms":created_ms,"text_ms":text_ms,"timing_ms":timing_ms,"terminal_ms":arrival,"metrics":a.events.timing,"timing_frames":a.events.timing_frames,"state_seen":a.events.turn_state.is_some(),"state_sent":a.events.sent_state}));
+                            eprintln!("timing {}",json!({"mode":a.plan.mode,"queued_ms":self.queued_ms,"first_frame_ms":first_frame,"created_ms":created_ms,"text_ms":text_ms,"timing_ms":timing_ms,"terminal_ms":arrival,"metrics":a.events.timing,"timing_frames":a.events.timing_frames,"state_seen":a.events.turn_state.is_some(),"state_sent":a.events.sent_state}));
                         }
                         if self.id.persistent && let Upstream::Ws(mut socket) = a.upstream {
                             if tools>0 {socket.turn_state=a.events.turn_state.take();}
                             a.history.commit(a.plan, &end.response_id, &end.assistant, end.outer_id.as_deref());
                             self.session.link = Some(Link {
-                                socket: *socket, history: a.history, last_id: end.response_id, route: a.route
+                                socket: transport::Parked::new(*socket), history: a.history, last_id: end.response_id, route: a.route
                             });
                         }
                         self.session.idle_from = Some(Instant::now());
@@ -500,6 +622,17 @@ async fn start() -> Result<(), &'static str> {
         http,
         sessions: Sessions::default(),
         admission: Arc::new(Semaphore::new(128 << 20)),
+        rejected: state::Rejected::default(),
+        stats: metrics::ToolStats::default(),
+        upload: Duration::from_millis(match std::env::var("WB_RS_UPLOAD_MS") {
+            Ok(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|ms| (100..=300_000).contains(ms))
+                .ok_or("invalid WB_RS_UPLOAD_MS")?,
+            Err(std::env::VarError::NotPresent) => 30_000,
+            Err(_) => return Err("invalid WB_RS_UPLOAD_MS"),
+        }),
     });
     app.standby.fill(&app.config, &accounts[0], MODELS[0]);
     let weak = Arc::downgrade(&app);
@@ -519,8 +652,8 @@ async fn start() -> Result<(), &'static str> {
             }),
         )
         .route("/v1/models", get(models))
+        .route("/v1/bridge/stats", get(stats))
         .route("/v1/chat/completions", post(chat))
-        .layer(DefaultBodyLimit::max(32 << 20))
         .with_state(app);
     eprintln!(
         "WorkBuddy Rust {} on loopback port {}",

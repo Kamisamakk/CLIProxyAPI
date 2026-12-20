@@ -1,4 +1,4 @@
-# WorkBuddy Rust 桥接 0.4.0
+# WorkBuddy Rust 桥接 0.5.0
 
 独立分支实验程序，默认只监听 `127.0.0.1:8318`。Go 稳定版在 8317 继续运行。本程序直接连接 Codex，不向 Go 版转发推理请求。根目录的 Go 服务代码保留，以下命令在 `workbuddy-rs` 目录执行。
 
@@ -22,12 +22,18 @@ cargo build --release --locked
 | WB_RS_STATE | 默认用户目录下 `.workbuddy-rs`，存放独立的 delivery.redb |
 | WB_RS_KEY | 可选。进程内单独的本机客户端密钥，覆盖配置文件里的客户端密钥 |
 | WB_RS_PRECONNECT | 默认为 1，设为 0 可关闭提前握手。两种模式都允许同会话安全续接 |
+| WB_RS_UPLOAD_MS | 入队取得执行权后本机接收正文的时限。默认 30000 毫秒，支持 100 至 300000 毫秒，不影响模型生成时间 |
 | WB_RS_TOOL_PROTOCOL | 默认 typed。batch 为旧版字符串结果。compact 为仅接受 JSON 的自定义工具实验模式 |
 | WB_RS_MOCK_WS | 仅测试编译允许，限 127.0.0.1，与正式凭据路径隔离 |
 
 登录由现有认证工具维护。程序只读启用的 `codex-*.json` 文件，每轮重新检查令牌版本与本地选择顺序，既不写入也不刷新授权文件。支持直连或本机 HTTP CONNECT 出站代理。不将入站 Authorization 转发到模型端。客户端密钥、端口和代理配置更改后要重启 Rust 服务。不会修改 WorkBuddy 默认模型或其他服务的配置。
 
 ## 设计
+
+- 本机接收正文前先预留容量，分块上传随数据逐步预留。单请求上限 32 MiB，共用 128 MiB 原始正文预算，进程实际内存还包含解析、上下文与连接。超大、超时或容量不足分别返回 413、408、429。大请求的 JSON 解析和历史计算让出异步工作线程。
+- 接管上一轮连接前先验证工具结果。缺失或重复 ID 的批次不会破坏原父响应。只在计算摘要时忽略解析无歧义的 JSON 参数排版和对象键序差异。字符串内空白、数组顺序、函数参数值和工具定义的实质变化仍参与检查。原始出站值不改写。
+- 空闲连接只有一个读取者，被动回应上游 Ping，不主动创建模型请求。断开或收到残留业务帧后弃用该连接。接管预连接与必要的冷拨共用 25 秒握手预算。明确返回 401 的令牌版本在接下来 60 秒排到其他版本之后，刷新后的令牌立即按原优先级参与选择。
+- 已鉴权客户端可用 `GET /v1/bridge/stats` 查看每个本机密钥最近 256 次已完成的工具回传。返回增量命中、超过 5 秒次数、排队、入口到提交、服务端与总耗时分布。P50 和 P95 使用向上取整的顺位，缺失服务端时长的样本不计入该项。各项不能简单相加。只在内存保留数值和标志，进程退出即清空。
 
 - 使用 Axum、Tokio 和单一 Responses WebSocket 读取路径。借鉴 [cliproxy-rs 中的连接归属与生命周期](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/crates/cpa-exec/src/codex_ws.rs)，每个调用方、对话和子代理有独立 FIFO。请求头通过鉴权后先入队，再接收和解析正文。上游身份或模型变化即撤销旧连接。最多保留 32 个会话，每个会话最多 8 个等待请求，空闲 150 秒后失效。
 - 启动、已鉴权的模型列表查询和正常 WebSocket 提交可触发一次预连接。最多储备 1 条未使用的连接，按登录文件和令牌版本隔离。握手不带会话头，不发模型请求，不定时补仓。首次使用才随请求写入 prompt_cache_key。取走的连接永远不回公共槽位。超过 55 秒、上游关闭或带残留业务帧的预连接会被弃用。刚启动、长时间闲置或多会话同时首发仍可能等待建连。
@@ -48,6 +54,7 @@ cargo build --release --locked
 
 ```powershell
 python -B workbuddy-rs/bench/bench_three.py --self-test
+python -B workbuddy-rs/bench/bench_three.py --rust-only --tools-only --native-timing --alternate-format --rust-pid <Rust进程号> --rust-port 8318 --control-pid <对照进程号> --control-port 8319 --seed 26122191 --groups 6 --rows 1800 --sample-ms 40
 python -B workbuddy-rs/bench/bench_three.py --rust-only --tools-only --native-timing --rust-pid <Rust进程号> --rust-port 8318 --control-pid <对照进程号> --control-port 8319 --seed 26122161 --groups 6 --rows 1800 --sample-ms 40
 python -B workbuddy-rs/bench/bench_three.py --rust-only --tools-only --rust-pid <Rust进程号> --rust-port 8318 --control-pid <旧版Rust进程号> --control-port 8319 --seed 26122107 --groups 6 --rows 1800 --sample-ms 40
 python -B workbuddy-rs/bench/bench_three.py --rust-only --tools-only --typed-return --rust-pid <Rust进程号> --rust-port 8318 --control-pid <旧版Rust进程号> --control-port 8319 --seed 26122127 --groups 3 --rows 1800 --sample-ms 40
@@ -67,13 +74,14 @@ python -B workbuddy-rs/bench/bench_three.py --rust-pid <Rust进程号> --go-pid 
 cargo build --manifest-path workbuddy-rs/Cargo.toml --release --locked --features mock --target-dir workbuddy-rs/target/mock
 python -B workbuddy-rs/bench/trace_tools.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --rows 1800
 python -B workbuddy-rs/bench/trace_tools.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --rows 1800 --typed-return --rust-only
-python -B workbuddy-rs/bench/guard_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --expiry --reaper --dial --routing
+python -B workbuddy-rs/bench/guard_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --expiry --reaper --dial --routing --idle --admission
+python -B workbuddy-rs/bench/recover_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe
 python -B workbuddy-rs/bench/soak_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --seconds 600 --sessions 12 --report-seconds 20
 python -B workbuddy-rs/bench/stress_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --sessions 4 --turns 10
 python -B workbuddy-rs/bench/stress_local.py --rust-mock workbuddy-rs/target/mock/release/workbuddy-rs.exe --sessions 4 --turns 10 --payload-kib 1024
 ```
 
-两个基准中的 `--typed-return` 仅改 Chat 端传输表示，把每个字符串装进单个文本块，再按逆序回传。原生动态工具依旧通过 app-server 回传相同的文本值。每个条件单独统计，避免把纯字符串场景的耗时变化归到文本块修复。
+`--alternate-format` 只在偶数组把历史工具参数重新缩进并按键名序列化工具定义，结果始终是原始字符串。另一个选项 `--typed-return` 把每个字符串装进单个文本块，再按逆序回传。原生动态工具通过 app-server 回传相同文本值。请分别统计不同场景。
 
 Go 的模拟路径通过测试夹具调用真实 WebSocket 执行器，跳过正式鉴权与 HTTP 路由。原生使用隔离无登录的本机模型提供方，故障注入没有覆盖其真实 HTTP 后备。生产版不会加载模拟上游。
 

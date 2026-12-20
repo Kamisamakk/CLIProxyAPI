@@ -2,7 +2,7 @@
 use crate::{
     config::{Hash, digest},
     protocol::History,
-    transport::Socket,
+    transport::Parked,
 };
 use http::HeaderMap;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
@@ -25,6 +25,26 @@ const RETENTION: u64 = 900;
 const MAX_SESSIONS: usize = 32;
 const WAITERS: usize = 8;
 const IDLE: Duration = Duration::from_secs(150);
+
+// A handshake 401 is evidence about this credential revision only.
+// Keep it as a last resort. Refreshed tokens bypass the cooldown.
+#[derive(Default)]
+pub struct Rejected(Mutex<HashMap<Hash, Instant>>);
+impl Rejected {
+    pub fn mark(&self, scope: Hash) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.insert(scope, Instant::now());
+        }
+    }
+    pub fn rank(&self, choices: &mut [crate::config::Account]) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+            if !cache.is_empty() {
+                choices.sort_by_key(|a| cache.contains_key(&a.scope));
+            }
+        }
+    }
+}
 
 pub struct DeliveryDb(Database, Mutex<HashSet<Hash>>, AtomicU64);
 pub type ReceiptKeys = (Hash, Vec<Hash>);
@@ -126,7 +146,7 @@ impl DeliveryDb {
 
 // Match the 0.2.0 structured encoding. Only assistant *message* fields
 // can be omitted; keys inside results, schemas or user content are data.
-fn feed(h: &mut Sha256, v: &Value, omit_reasoning: bool) {
+pub(crate) fn feed(h: &mut Sha256, v: &Value, omit_reasoning: bool) {
     match v {
         Value::Object(o) => {
             h.update([1]);
@@ -166,32 +186,44 @@ fn feed(h: &mut Sha256, v: &Value, omit_reasoning: bool) {
 
 // Return the canonical identity and, only if different, the original
 // history digest. Never clone a large transcript or sort an arbitrary array.
-fn history_keys(messages: &Value) -> (Hash, Option<Hash>) {
+fn history_keys(messages: &Value) -> (Hash, Option<Hash>, Option<Hash>) {
     let mut h = Sha256::new();
     let Some(list) = messages.as_array() else {
         feed(&mut h, messages, false);
-        return (h.finalize().into(), None);
+        return (h.finalize().into(), None, None);
     };
     h.update([2]);
     h.update((list.len() as u64).to_le_bytes());
-    let (changed, _) = feed_list(&mut h, list, None);
+    let mut prior = h.clone();
+    let (changed, _, arguments_changed) = feed_list(&mut h, list, None, true);
+    // Only legacy receipts use the pre-canonical argument representation.
+    let before = arguments_changed.then(|| {
+        feed_list(&mut prior, list, None, false);
+        prior.finalize().into()
+    });
     let old = changed.then(|| {
         let mut prev = Sha256::new();
         feed(&mut prev, messages, false);
         prev.finalize().into()
     });
-    (h.finalize().into(), old)
+    (h.finalize().into(), old, before)
 }
 
 // Hash only the history projected to the model. Prefix boundaries inside
 // a single contiguous group of results are deliberately not eligible.
 pub(crate) fn continuation_keys(list: &[Value], boundary: Option<usize>) -> (Hash, Option<Hash>) {
     let mut sha = Sha256::new();
-    let (_, prefix) = feed_list(&mut sha, list, boundary);
+    let (_, prefix, _) = feed_list(&mut sha, list, boundary, true);
     (sha.finalize().into(), prefix)
 }
 
-fn feed_list(h: &mut Sha256, list: &[Value], boundary: Option<usize>) -> (bool, Option<Hash>) {
+fn feed_list(
+    h: &mut Sha256,
+    list: &[Value],
+    boundary: Option<usize>,
+    normalize: bool,
+) -> (bool, Option<Hash>, bool) {
+    let mut arguments_changed = false;
     let mut prefix = None;
     let mut changed = false;
     let mut i = 0;
@@ -204,7 +236,13 @@ fn feed_list(h: &mut Sha256, list: &[Value], boundary: Option<usize>) -> (bool, 
             let drop_fields = m["role"] == "assistant"
                 && (m.get("reasoning").is_some() || m.get("reasoning_content").is_some());
             changed |= drop_fields;
-            feed(h, m, drop_fields);
+            let canonical = if normalize && m["role"] == "assistant" && m["tool_calls"].is_array() {
+                crate::protocol::canonical_calls(m)
+            } else {
+                None
+            };
+            arguments_changed |= canonical.is_some();
+            feed(h, canonical.as_ref().unwrap_or(m), drop_fields);
             i += 1;
             continue;
         }
@@ -231,7 +269,7 @@ fn feed_list(h: &mut Sha256, list: &[Value], boundary: Option<usize>) -> (bool, 
             changed = true;
         }
     }
-    (changed, prefix)
+    (changed, prefix, arguments_changed)
 }
 
 fn one<'a>(h: &'a HeaderMap, key: &str) -> Result<Option<&'a str>, &'static str> {
@@ -300,7 +338,7 @@ impl Identity {
             };
             (now, trace.unwrap_or(now))
         };
-        let (history, original) = history_keys(messages);
+        let (history, original, before) = history_keys(messages);
         let keyed = |(name, id): (&str, &str), history: &Hash| {
             digest(&[
                 scope,
@@ -312,8 +350,14 @@ impl Identity {
         };
         let key = keyed(current, &history);
         let mut legacy = Vec::with_capacity(2);
+        if let Some(old) = before.as_ref() {
+            legacy.push(keyed(current, old));
+        }
         if prior != current || original.is_some() {
-            legacy.push(keyed(prior, original.as_ref().unwrap_or(&history)));
+            legacy.push(keyed(
+                prior,
+                original.as_ref().or(before.as_ref()).unwrap_or(&history),
+            ));
         }
         if prior.0 != REQUEST {
             legacy.push(digest(&[
@@ -328,7 +372,7 @@ impl Identity {
 }
 
 pub struct Link {
-    pub socket: Socket,
+    pub socket: Parked,
     pub history: History,
     pub last_id: String,
     pub route: Hash,
@@ -480,6 +524,30 @@ mod tests {
         headers.insert("x-conversation-message-id", "changed".parse().unwrap());
         assert_eq!(receipt(&headers).0, idem);
         assert_ne!(idem, message);
+    }
+    #[test]
+    fn auth_failure_defers_only_the_same_revision() {
+        let account = |rev| crate::config::Account {
+            scope: [rev; 32],
+            token: String::new(),
+            account: String::new(),
+        };
+        let rejected = Rejected::default();
+        rejected.mark([1; 32]);
+        let mut a = [account(1), account(2), account(3)];
+        rejected.rank(&mut a);
+        assert_eq!(a.map(|x| x.scope[0]), [2, 3, 1]);
+        let mut rotated = [account(4), account(2)];
+        rejected.rank(&mut rotated);
+        assert_eq!(rotated[0].scope, [4; 32]);
+        rejected
+            .0
+            .lock()
+            .unwrap()
+            .insert([1; 32], Instant::now() - Duration::from_secs(61));
+        let mut a = [account(1), account(2)];
+        rejected.rank(&mut a);
+        assert_eq!(a[0].scope, [1; 32]);
     }
     #[test]
     fn receipt_survives_restart() {

@@ -1,9 +1,9 @@
 //! WorkBuddy Chat to Codex Responses framing. A History belongs to exactly one
 //! live connection, caller and account. The owner resets it on any socket loss.
+use crate::state::feed;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
 
 type Fingerprint = [u8; 32];
 type Result<T> = std::result::Result<T, String>;
@@ -50,6 +50,8 @@ pub struct Plan {
     pub allowed: HashSet<String>,
     serial: bool,
     required: bool,
+    // A late completion must not overwrite a newer, already committed anchor.
+    based_on: Option<Fingerprint>,
     proof: Proof,
     historical_ids: HashSet<Fingerprint>,
 }
@@ -94,34 +96,10 @@ impl Plan {
     }
 }
 
-// Length-delimited message boundaries are not needed: NUL cannot occur as
-// a literal byte inside JSON. Stream values to SHA-256 without copying images.
-#[derive(Default)]
-struct HashWriter(Sha256);
-impl Write for HashWriter {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.update(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-impl HashWriter {
-    fn add(&mut self, value: &Value) -> Result<()> {
-        serde_json::to_writer(&mut *self, value).map_err(|_| "invalid JSON value")?;
-        self.0.update([0]);
-        Ok(())
-    }
-    fn digest(&self) -> Fingerprint {
-        self.0.clone().finalize().into()
-    }
-}
-
-fn fingerprint(value: &Value) -> Result<Fingerprint> {
-    let mut h = HashWriter::default();
-    h.add(value)?;
-    Ok(h.digest())
+fn fingerprint(value: &Value) -> Fingerprint {
+    let mut h = Sha256::new();
+    feed(&mut h, value, false);
+    h.finalize().into()
 }
 fn key(id: &str) -> Fingerprint {
     Sha256::digest(id.as_bytes()).into()
@@ -143,6 +121,71 @@ fn string<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
     v.get(field)
         .and_then(Value::as_str)
         .ok_or_else(|| "missing or invalid string field".into())
+}
+
+// Only hash a normalized spelling when parsing it is lossless. serde_json
+// rounds very large numbers and some decimal values to f64. Preserve the raw
+// spelling for these cases rather than treating distinct inputs as equal.
+fn canonical_arguments(raw: &str, mut parsed: Value) -> Option<String> {
+    fn has_float(v: &Value) -> bool {
+        match v {
+            Value::Number(n) => n.is_f64(),
+            Value::Object(m) => m.values().any(has_float),
+            Value::Array(a) => a.iter().any(has_float),
+            _ => false,
+        }
+    }
+    if !parsed.is_object() {
+        return None;
+    }
+    // preserve_order lets us verify the numeric spelling before sorting.
+    // This guard only compares the input with its own encoding; the actual
+    // fingerprint below still includes every space inside string values.
+    if has_float(&parsed) {
+        let original = serde_json::to_string(&parsed).ok()?;
+        if !raw
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .eq(original.bytes().filter(|b| !b.is_ascii_whitespace()))
+        {
+            return None;
+        }
+    }
+    parsed.sort_all_objects();
+    let normalized = serde_json::to_string(&parsed).ok()?;
+    (normalized != raw).then_some(normalized)
+}
+
+/// A receipt and a continuation must recognize the same Chat function call.
+/// Work on one assistant message only, and only copy it on the first edit.
+/// Never normalize user text, opaque result strings, or the outgoing request.
+pub(crate) fn canonical_calls(message: &Value) -> Option<Value> {
+    if message["role"] != "assistant" {
+        return None;
+    }
+    let calls = message["tool_calls"].as_array()?;
+    if calls.len() > MAX_CALLS {
+        return None;
+    }
+    let mut copy = None;
+    for (i, call) in calls.iter().enumerate() {
+        if call["type"] != "function" {
+            return None;
+        }
+        let raw = call["function"]["arguments"].as_str()?;
+        if raw.len() > MAX_ARGUMENT_BYTES {
+            return None;
+        }
+        if raw == "{}" {
+            continue;
+        }
+        let parsed = crate::events::parse(raw).ok()?;
+        if let Some(value) = canonical_arguments(raw, parsed) {
+            let updated = copy.get_or_insert_with(|| message.clone());
+            updated["tool_calls"][i]["function"]["arguments"] = Value::String(value);
+        }
+    }
+    copy
 }
 
 impl History {
@@ -176,7 +219,7 @@ impl History {
                 }
             }
         }
-        let mut options = HashWriter::default();
+        let mut options = Sha256::new();
         let mut fields: Vec<_> = request
             .as_object()
             .ok_or("invalid Chat request")?
@@ -187,15 +230,15 @@ impl History {
             // These are downstream-only presentation switches. They must
             // never discard a verified model-side reasoning continuation.
             if !matches!(name.as_str(), "messages" | "stream" | "stream_options") {
-                options.add(&Value::String(name.clone()))?;
-                options.add(value)?;
+                feed(&mut options, &Value::String(name.clone()), false);
+                feed(&mut options, value, false);
             }
         }
-        options.add(&wire["prompt_cache_key"])?;
-        options.add(&json!(protocol as u8))?;
+        feed(&mut options, &wire["prompt_cache_key"], false);
+        feed(&mut options, &json!(protocol as u8), false);
         let mut proof = Proof {
             turn: uuid::Uuid::new_v4(),
-            options: options.digest(),
+            options: options.finalize().into(),
             prefix,
             count: messages.len(),
             batch: tools.batch,
@@ -210,7 +253,7 @@ impl History {
         {
             let rest = &messages[prev.request.count..];
             if rest[0]["role"] == "assistant"
-                && fingerprint(&assistant_items(&rest[0])?)? == prev.assistant
+                && fingerprint(&assistant_items(&rest[0], true)?) == prev.assistant
             {
                 let tail = &rest[1..];
                 if prev.calls.is_empty() && tail.len() == 1 && tail[0]["role"] == "user" {
@@ -219,8 +262,11 @@ impl History {
                 } else if !prev.calls.is_empty() && tail.iter().all(|v| v["role"] == "tool") {
                     let results = ordered_results(tail, &prev.calls)?;
                     if let Some(outer) = &prev.outer_id {
-                        if let Some(values) =
-                            results.iter().map(batch_text).collect::<Option<Vec<_>>>()
+                        if let Some(values) = results
+                            .iter()
+                            .copied()
+                            .map(batch_text)
+                            .collect::<Option<Vec<_>>>()
                         {
                             let encoded = serde_json::to_string(&values)
                                 .map_err(|_| "invalid batch output")?;
@@ -231,27 +277,36 @@ impl History {
                             } else {
                                 "function_call_output"
                             };
-                            let output = if protocol == ToolWire::Batch {
+                            let mut result = json!({"type":kind,"call_id":outer});
+                            result["output"] = if protocol == ToolWire::Batch {
                                 Value::String(encoded)
-                            } else if compact {
-                                // Measure from Chat delivery to the correlated result.
-                                // Do not claim a shell ran or the actions succeeded.
-                                let elapsed = prev.delivered_at.elapsed().as_secs_f64();
-                                let header = format!(
-                                    "Tool results received\nWall time {elapsed:.1} seconds\nOutput:\n"
-                                );
-                                json!([{"type":"input_text","text":header},{"type":"input_text","text":encoded}])
                             } else {
-                                json!([{"type":"input_text","text":encoded}])
+                                let mut parts = Vec::with_capacity(2);
+                                if compact {
+                                    // Measure from Chat delivery to the correlated result.
+                                    // Do not claim a shell ran or the actions succeeded.
+                                    let elapsed = prev.delivered_at.elapsed().as_secs_f64();
+                                    let header = format!(
+                                        "Tool results received\nWall time {elapsed:.1} seconds\nOutput:\n"
+                                    );
+                                    parts.push(json!({"type":"input_text","text":header}));
+                                }
+                                let mut part = json!({"type":"input_text"});
+                                part["text"] = Value::String(encoded);
+                                parts.push(part);
+                                Value::Array(parts)
                             };
-                            input.push(json!({"type":kind,"call_id":outer,"output":output}));
+                            input.push(result);
                             mode = "tool_delta";
                         } else {
                             // A multimodal result cannot be losslessly packed as a string.
                             proof.batch = false;
                         }
                     } else {
-                        input = results;
+                        input = results
+                            .into_iter()
+                            .map(result_item)
+                            .collect::<Result<_>>()?;
                         mode = "tool_delta";
                     }
                 }
@@ -286,7 +341,7 @@ impl History {
             && !flat.is_empty()
             && tools.choice.as_ref().is_none_or(|choice| choice == "auto")
             && short_system(messages)
-            && serde_json::to_vec(&flat).is_ok_and(|v| v.len() < 8 << 10);
+            && serde_json::to_writer(&mut [0u8; 8191][..], &flat).is_ok();
         if mode == "full" {
             input = full_input(if hoist { &messages[1..] } else { messages })?;
         }
@@ -338,6 +393,7 @@ impl History {
             compact,
             serial: request["parallel_tool_calls"] == false,
             required: request["tool_choice"] == "required" || request["tool_choice"].is_object(),
+            based_on: self.previous.as_ref().map(|p| key(&p.response_id)),
             allowed: tools.allowed,
             proof,
             historical_ids,
@@ -353,6 +409,9 @@ impl History {
         assistant: &Value,
         outer_id: Option<&str>,
     ) {
+        if plan.based_on != self.previous.as_ref().map(|p| key(&p.response_id)) {
+            return;
+        }
         let previous = self.previous.take();
         if !identifier(response_id)
             || previous.is_some_and(|a| a.response_id == response_id)
@@ -360,12 +419,10 @@ impl History {
         {
             return;
         }
-        let Ok(items) = assistant_items(assistant) else {
+        let Ok(items) = assistant_items(assistant, true) else {
             return;
         };
-        let Ok(projection) = fingerprint(&items) else {
-            return;
-        };
+        let projection = fingerprint(&items);
         let mut calls = Vec::new();
         for item in items.as_array().into_iter().flatten() {
             if item["type"] == "function_call" {
@@ -546,7 +603,7 @@ fn message_item(m: &Value) -> Result<Value> {
     Ok(json!({"type":"message","role":role,"content":content_parts(&m["content"],role)?}))
 }
 
-fn assistant_items(m: &Value) -> Result<Value> {
+fn assistant_items(m: &Value, for_digest: bool) -> Result<Value> {
     if !only(
         m,
         &[
@@ -588,11 +645,22 @@ fn assistant_items(m: &Value) -> Result<Value> {
                 || id.len() > MAX_CALL_ID_BYTES
                 || !function_name(name)
                 || args.len() > MAX_ARGUMENT_BYTES
-                || !crate::events::parse(args).is_ok_and(|v| v.is_object())
             {
                 return Err("invalid historical function call".into());
             }
-            result.push(json!({"type":"function_call","name":name,"call_id":id,"arguments":args}));
+            let parsed =
+                crate::events::parse(args).map_err(|_| "invalid historical function call")?;
+            if !parsed.is_object() {
+                return Err("invalid historical function call".into());
+            }
+            let normalized = if for_digest {
+                canonical_arguments(args, parsed)
+            } else {
+                None
+            };
+            let mut item = json!({"type":"function_call","name":name,"call_id":id});
+            item["arguments"] = Value::String(normalized.unwrap_or_else(|| args.to_owned()));
+            result.push(item);
         }
     }
     if result.is_empty() {
@@ -602,45 +670,49 @@ fn assistant_items(m: &Value) -> Result<Value> {
 }
 
 fn result_item(m: &Value) -> Result<Value> {
-    if m["role"] != "tool" || !only(m, &["role", "content", "tool_call_id"]) {
-        return Err("invalid tool result".into());
-    }
     let id = string(m, "tool_call_id")?;
-    let output = if m["content"].is_string() {
+    let mut result = json!({"type":"function_call_output","call_id":id});
+    result["output"] = if m["content"].is_string() {
         m["content"].clone()
     } else {
         Value::Array(content_parts(&m["content"], "tool")?)
     };
-    Ok(json!({"type":"function_call_output","call_id":id,"output":output}))
+    Ok(result)
 }
 
 // A single typed text part is equivalent to a Chat string. Never flatten
 // images, discard additional parts or coerce a JSON-looking result.
 fn batch_text(result: &Value) -> Option<&str> {
-    let output = &result["output"];
+    let output = &result["content"];
     if let Some(text) = output.as_str() {
         return Some(text);
     }
     let [part] = output.as_array()?.as_slice() else {
         return None;
     };
-    if part["type"] != "input_text" {
+    if !only(part, &["type", "text"])
+        || !matches!(
+            part["type"].as_str(),
+            Some("text" | "input_text" | "output_text")
+        )
+    {
         return None;
     }
     part["text"].as_str()
 }
 
-fn ordered_results(tail: &[Value], calls: &[Fingerprint]) -> Result<Vec<Value>> {
+// Sort borrowed Chat results before encoding so a large textual tool result
+// does not pass through an intermediate owned Responses object.
+fn ordered_results<'a>(tail: &'a [Value], calls: &[Fingerprint]) -> Result<Vec<&'a Value>> {
     if tail.len() != calls.len() {
         return Err("incomplete tool results".into());
     }
-    let mut by_id = HashMap::new();
+    let mut by_id = HashMap::with_capacity(tail.len());
     for m in tail {
-        let result = result_item(m)?;
-        if by_id
-            .insert(key(string(&result, "call_id")?), result)
-            .is_some()
-        {
+        if m["role"] != "tool" || !only(m, &["role", "content", "tool_call_id"]) {
+            return Err("invalid tool result".into());
+        }
+        if by_id.insert(key(string(m, "tool_call_id")?), m).is_some() {
             return Err("duplicate tool result".into());
         }
     }
@@ -665,7 +737,7 @@ fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
         }
         match role {
             "assistant" => {
-                let Value::Array(items) = assistant_items(m)? else {
+                let Value::Array(items) = assistant_items(m, false)? else {
                     return Err("invalid assistant history".into());
                 };
                 for item in items {
@@ -681,7 +753,9 @@ fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
                 }
                 received += 1;
                 if received == pending.len() {
-                    input.extend(ordered_results(&messages[i + 1 - received..=i], &pending)?);
+                    for result in ordered_results(&messages[i + 1 - received..=i], &pending)? {
+                        input.push(result_item(result)?);
+                    }
                     pending.clear();
                     received = 0;
                 }
@@ -1181,6 +1255,127 @@ mod tests {
         assert_eq!(ids, vec!["call_a", "call_b"]);
         assert_eq!(plan.wire["tools"][0]["name"], "lookup");
     }
+
+    #[test]
+    fn object_spelling_is_not_a_branch_but_data_edits_are() {
+        let mut h = History::default();
+        let mut r = tools_request();
+        let p = h.prepare_for(&r, "cache", ToolWire::Compact).unwrap();
+        let mut a = assistant();
+        let original = r#"{"x":{"z":0.5,"a":true},"path":"a b","ids":[1,2]}"#;
+        a["tool_calls"][0]["function"]["arguments"] = json!(original);
+        h.commit(p, "r1", &a, Some("outer"));
+        add_results(&mut r);
+        let spelling = r#"{ "ids": [1, 2], "path": "a b", "x": {"a":true,"z": 0.5} }"#;
+        r["messages"][2]["tool_calls"][0]["function"]["arguments"] = json!(spelling);
+        let schema = &mut r["tools"][0]["function"]["parameters"];
+        let ty = schema.as_object_mut().unwrap().remove("type").unwrap();
+        schema["type"] = ty;
+        let saved = r.clone();
+        let p = h.prepare_for(&r, "cache", ToolWire::Compact).unwrap();
+        assert_eq!(r, saved);
+        assert_eq!(p.mode, "tool_delta");
+        assert_eq!(p.wire["previous_response_id"], "r1");
+        for changed in [
+            spelling.replace("a b", "ab"),
+            spelling.replace("1, 2", "2, 1"),
+            spelling.replace("true", "false"),
+            spelling.replace("0.5", "0.6"),
+        ] {
+            let mut edit = r.clone();
+            edit["messages"][2]["tool_calls"][0]["function"]["arguments"] = json!(changed);
+            let full = h.prepare_for(&edit, "cache", ToolWire::Compact).unwrap();
+            assert_eq!(full.mode, "full");
+            assert!(full.wire.get("previous_response_id").is_none());
+            let input = full.wire["input"].as_array().unwrap();
+            let actual = input.iter().find(|it| it["call_id"] == "call_a").unwrap();
+            assert_eq!(actual["arguments"], changed);
+        }
+        let mut reordered = r.clone();
+        reordered["tools"].as_array_mut().unwrap().swap(0, 1);
+        assert_eq!(
+            h.prepare_for(&reordered, "cache", ToolWire::Compact)
+                .unwrap()
+                .mode,
+            "full"
+        );
+        let text = json!({"role":"assistant","content":"Done"});
+        h.commit(p, "r2", &text, None);
+        r["messages"][2]["tool_calls"][0]["function"]["arguments"] = json!(original);
+        let m = r["messages"].as_array_mut().unwrap();
+        m.push(text);
+        m.push(json!({"role":"user","content":"continue"}));
+        assert_eq!(
+            h.prepare_for(&r, "cache", ToolWire::Compact).unwrap().mode,
+            "delta"
+        );
+        r["messages"][3]["content"] = json!(" B ");
+        assert_eq!(
+            h.prepare_for(&r, "cache", ToolWire::Compact).unwrap().mode,
+            "full"
+        );
+    }
+
+    #[test]
+    fn receipt_normalization_keeps_arguments_as_strings_and_rejects_ambiguity() {
+        let mut a = assistant();
+        assert!(canonical_calls(&a).is_none());
+        a["tool_calls"][0]["function"]["arguments"] =
+            json!(r#"{ "z": [ { "b": 2, "a": 1 } ], "a": "a b" }"#);
+        let normalized = canonical_calls(&a).unwrap();
+        assert_eq!(
+            normalized["tool_calls"][0]["function"]["arguments"],
+            r#"{"a":"a b","z":[{"a":1,"b":2}]}"#
+        );
+        assert!(canonical_calls(&normalized).is_none());
+        for invalid in [
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"z":0.1000000000000000000001,"a":1}"#,
+            "{",
+            "[]",
+        ] {
+            a["tool_calls"][0]["function"]["arguments"] = json!(invalid);
+            assert!(canonical_calls(&a).is_none());
+        }
+    }
+
+    #[test]
+    fn stale_completion_cannot_replace_a_new_anchor() {
+        let mut h = History::default();
+        let mut r = tools_request();
+        let first = h.prepare(&r, "cache").unwrap();
+        let stale = h.prepare(&r, "cache").unwrap();
+        h.commit(first, "first", &assistant(), Some("outer"));
+        h.commit(stale, "late", &assistant(), Some("other"));
+        add_results(&mut r);
+        let next = h.prepare(&r, "cache").unwrap();
+        assert_eq!(next.mode, "tool_delta");
+        assert_eq!(next.wire["previous_response_id"], "first");
+        assert_eq!(next.wire["input"][0]["call_id"], "outer");
+        h.commit(
+            next,
+            "first",
+            &json!({"role":"assistant","content":"ignored"}),
+            None,
+        );
+        assert!(h.previous.is_none());
+    }
+
+    #[test]
+    fn large_borrowed_result_keeps_opaque_text_and_correlation() {
+        let (h, mut r) = batch_session();
+        let opaque = format!("  {{\"b\": 2, \"a\": \"{}\"}}\n", "x".repeat(1 << 20));
+        r["messages"][3]["content"] = json!([{"type":"text","text":opaque}]);
+        let next = h.prepare(&r, "cache").unwrap();
+        assert_eq!(next.mode, "tool_delta");
+        let values: Vec<String> =
+            serde_json::from_str(next.wire["input"][0]["output"].as_str().unwrap()).unwrap();
+        assert_eq!(values[0], "A");
+        assert!(values[1] == opaque);
+        r["messages"][3]["content"][0]["extra"] = json!(true);
+        assert!(h.prepare(&r, "cache").is_err());
+    }
+
     #[test]
     fn edited_history_never_chains() {
         let (h, r) = batch_session();

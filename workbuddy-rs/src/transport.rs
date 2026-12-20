@@ -41,6 +41,7 @@ fn route_hint(model: &str) -> Result<HeaderValue, Setup> {
     HeaderValue::from_str(&format!("model={model};tier=default")).map_err(|_| Setup::Unavailable)
 }
 pub const LIMIT: usize = 64 * 1024 * 1024;
+const SETUP_BUDGET: Duration = Duration::from_secs(25);
 #[cfg(not(feature = "mock"))]
 const DEST: &str = "chatgpt.com:443";
 #[cfg(not(feature = "mock"))]
@@ -194,7 +195,7 @@ async fn connect(
     key: Option<&str>,
     model: &str,
 ) -> Result<Socket, Setup> {
-    tokio::time::timeout(Duration::from_secs(25), dial(config, a, key, model))
+    tokio::time::timeout(SETUP_BUDGET, dial(config, a, key, model))
         .await
         .unwrap_or(Err(Setup::Http))
 }
@@ -206,7 +207,7 @@ struct Pending {
     scope: crate::config::Hash,
     model: String,
     born: Instant,
-    task: tokio::task::JoinHandle<Result<Socket, Setup>>,
+    task: tokio::task::JoinHandle<Result<Parked, Setup>>,
 }
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -264,10 +265,25 @@ impl Standby {
             scope: a.scope,
             born,
             model: model.clone(),
-            task: tokio::spawn(async move { connect(&cfg, &a, None, &model).await }),
+            task: tokio::spawn(
+                async move { connect(&cfg, &a, None, &model).await.map(Parked::new) },
+            ),
         });
     }
     pub async fn checkout(
+        &self,
+        cfg: &Config,
+        account: &Account,
+        cache: &str,
+        model: &str,
+    ) -> Result<(Socket, &'static str), Setup> {
+        // Joining a failed standby must not cost two consecutive handshake
+        // budgets. This future owns only connections without a submitted turn.
+        tokio::time::timeout(SETUP_BUDGET, self.acquire(cfg, account, cache, model))
+            .await
+            .unwrap_or(Err(Setup::Http))
+    }
+    async fn acquire(
         &self,
         cfg: &Config,
         account: &Account,
@@ -290,12 +306,13 @@ impl Standby {
                 "joining"
             };
             match (&mut p.task).await {
-                Ok(Ok(mut ws)) => {
-                    if reusable(&mut ws) {
+                Ok(Ok(parked)) => {
+                    if let Some(ws) = parked.resume().await {
                         return Ok((ws, status));
                     }
                 }
                 Ok(Err(Setup::Auth)) => return Err(Setup::Auth),
+                Ok(Err(Setup::Unavailable)) => return Err(Setup::Unavailable),
                 // Only an unused handshake failed. A normal dial still has
                 // the per-request session headers the standby intentionally lacks.
                 _ => {}
@@ -307,19 +324,64 @@ impl Standby {
     }
 }
 
+// While a user tool runs, keep polling the WS so tungstenite can answer
+// server Ping frames. Hand the socket back by ownership transfer, never
+// by sharing a reader. Every unexpected data frame retires the link.
+pub struct Parked {
+    wake: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<Option<Socket>>,
+}
+impl Drop for Parked {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
+impl Parked {
+    pub fn new(mut socket: Socket) -> Self {
+        let (wake, mut claim) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    signal=&mut claim=>{
+                        signal.ok()?;
+                        return reusable(&mut socket).then_some(socket);
+                    },
+                    frame=socket.inner.next()=>{
+                        if !idle_frame(frame?.ok()?){return None}
+                    }
+                }
+            }
+        });
+        Self {
+            wake: Some(wake),
+            task,
+        }
+    }
+    pub async fn resume(mut self) -> Option<Socket> {
+        self.wake.take()?.send(()).ok()?;
+        (&mut self.task).await.ok().flatten()
+    }
+}
+fn idle_frame(frame: Message) -> bool {
+    match frame {
+        Message::Ping(_) | Message::Pong(_) => true,
+        Message::Text(b) if b.len() < 32768 => {
+            crate::events::parse(&b).is_ok_and(|v| v["type"] == "codex.rate_limits")
+        }
+        _ => false,
+    }
+}
 // Retire an idle connection with unresolved data. It must never donate a
 // previous turn's output to a new request. No background generation or ping.
-pub fn reusable(socket: &mut Socket) -> bool {
+fn reusable(socket: &mut Socket) -> bool {
     for _ in 0..8 {
         match socket.inner.next().now_or_never() {
             None => return true,
-            Some(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
-            Some(Some(Ok(Message::Text(b))))
-                if b.len() < 32768
-                    && serde_json::from_str::<Value>(&b)
-                        .is_ok_and(|v| v["type"] == "codex.rate_limits") =>
-            {
-                continue;
+            Some(Some(Ok(frame))) => {
+                if !idle_frame(frame) {
+                    return false;
+                }
             }
             _ => return false,
         }
@@ -337,8 +399,17 @@ pub enum Upstream {
 }
 
 impl Upstream {
-    pub async fn send(mut socket: Socket, wire: &Value) -> Result<(Self, usize), &'static str> {
-        let b = serde_json::to_string(wire).map_err(|_| "invalid_request")?;
+    pub async fn send(
+        mut socket: Socket,
+        wire: &Value,
+        heavy: bool,
+    ) -> Result<(Self, usize), &'static str> {
+        let b = if heavy {
+            tokio::task::block_in_place(|| serde_json::to_string(wire))
+        } else {
+            serde_json::to_string(wire)
+        }
+        .map_err(|_| "invalid_request")?;
         if b.len() > LIMIT {
             return Err("request_too_large");
         }

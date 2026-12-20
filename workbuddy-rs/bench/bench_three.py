@@ -454,14 +454,25 @@ class ObservedStream:
 
 
 class ObservedConnection:
-    def __init__(self, connection, timing, typed_return=False):
+    def __init__(self, connection, timing, typed_return=False, reformat=False):
         self.connection, self.timing = connection, timing
         self.count = 0
         self.typed_return = typed_return
+        self.reformat = reformat
 
     def request(self, *args, **kwargs):
         self.count += 1
         if self.count > 1:
+            if self.reformat:
+                method, url, body, headers = args
+                q = json.loads(body)
+                for item in q["messages"]:
+                    for call in item.get("tool_calls") or []:
+                        fn = call["function"]
+                        fn["arguments"] = json.dumps(json.loads(fn["arguments"]), indent=2, sort_keys=True)
+                # The function definitions and the returned text values are unchanged.
+                q["tools"] = json.loads(json.dumps(q["tools"], sort_keys=True))
+                args = method, url, json.dumps(q).encode(), headers
             if self.typed_return:
                 method, url, body, headers = args
                 q = json.loads(body)
@@ -493,7 +504,8 @@ class Chat(tools.ChatTools):
 
     def lookup(self, messages):
         original, timing = self.conn, ToolTiming()
-        self.conn = ObservedConnection(original, timing, getattr(self, "typed_return", False))
+        self.conn = ObservedConnection(original, timing, getattr(self, "typed_return", False),
+                                       getattr(self, "reformat", False))
         try:
             return timing.complete(self.measure_tools(messages))
         finally:
@@ -628,6 +640,10 @@ def benchmark(clients, meters, args):
             order = names[start:] + names[:start]
             for position, name in enumerate(order, 1):
                 info = {"client": name, "group": group, "position": position}
+                if getattr(args,"alternate_format",False):
+                    info["reformatted_group"] = group % 2 == 0
+                    if name != "native":
+                        clients[name].reformat = info["reformatted_group"]
                 emit(event="started", **info, case=tasks[0][0])
                 rows.extend(measure_group(clients[name], meters[name], tasks, info, interval))
     summarize(rows, names)
@@ -741,6 +757,8 @@ def main():
     parser.add_argument("--go-pid", type=int)
     parser.add_argument("--rust-pid", type=int)
     parser.add_argument("--reverse-order", action="store_true", help="reverse the rotation for a second matched block")
+    parser.add_argument("--alternate-format", action="store_true",
+                        help="even groups reserialize historical tool arguments and schema keys before Chat return")
     parser.add_argument("--tools-only", action="store_true", help="only paired lookup tasks, no extra text turns")
     parser.add_argument("--native-timing", action="store_true",
                         help="collect anonymized server timing for native Codex only")
@@ -784,7 +802,7 @@ def main():
     emit(event="config", model=latency.MODEL, effort=latency.EFFORT, tier=latency.TIER,
          groups=args.groups, rows=args.rows, seed=args.seed, sample_ms=args.sample_ms,
          idle_seconds=args.idle_seconds, tools_only=args.tools_only, typed_return=args.typed_return,
-         native_timing=args.native_timing, reverse_order=args.reverse_order,
+         native_timing=args.native_timing, reverse_order=args.reverse_order, alternate_format=args.alternate_format,
          scope="native job and supplied bridge processes")
     with contextlib.ExitStack() as stack:
         meters, clients = {}, {}

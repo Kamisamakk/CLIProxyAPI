@@ -5,6 +5,8 @@ Add --expiry to wait out the actual 55-second standby lifetime or --reaper
 to check the 15-second idle sweep after a duplicate tool request.
 Add --dial for a controlled delayed-upgrade comparison with preconnect on and off.
 Add --routing for model-specific upgrades and private tool-turn state checks.
+Add --admission for rejected uploads, incomplete tool rounds and stable history matching.
+Add --idle for passive ping replies and safe recovery after an upstream close.
 Only synthetic data, loopback sockets and a temporary receipt database are used.
 """
 
@@ -70,7 +72,7 @@ class Probe(local.Loopback):
             self.sockets[ws] = n
             self.bound[n] = bool(header_names.intersection({
                 "session_id", "conversation_id", "x_session_id", "x_conversation_id"}))
-            if self.mode == "routing":
+            if self.mode in ("routing", "admission", "idle"):
                 self.routing[n] = (ws.request.headers.get_all("x-codex-routing-hint"),
                                    ws.request.headers.get_all("x-responsesapi-include-timing-metrics"),
                                    "x_codex_turn_state" in header_names)
@@ -92,6 +94,8 @@ class Probe(local.Loopback):
             attempt = len(self.observed)
         if self.mode == "routing":
             return self.route_response(ws, request)
+        if self.mode in ("admission", "idle"):
+            return self.admission_response(ws, request, attempt)
         if self.mode not in ("receipt", "reaper"):
             return super().respond(ws, request)
         if self.mode == "receipt" and attempt == 1:
@@ -140,6 +144,33 @@ class Probe(local.Loopback):
                                 output_index=0, item=item)))
         ws.send(json.dumps(dict(type="responsesapi.websocket_timing", response_id=rid,
                                 timing_metrics={"pre_inference_ms": 2, "num_engine_calls": 1})))
+        resp.update(status="completed", output=[item],
+                    usage=dict(input_tokens=4, output_tokens=3, total_tokens=7))
+        ws.send(json.dumps(dict(type="response.completed", sequence_number=2, response=resp)))
+        return True
+
+    def admission_response(self, ws, request, attempt):
+        items = request["input"]
+        follow = any(i.get("type") == "function_call_output" for i in items)
+        if not follow and not any(i.get("type") == "additional_tools" for i in items):
+            return super().respond(ws, request)
+        resp = dict(id=f"resp_admission_{attempt}", model=request["model"],
+                    status="in_progress", service_tier="default", output=[])
+        if request.get("previous_response_id"):
+            resp["previous_response_id"] = request["previous_response_id"]
+        ws.send(json.dumps(dict(type="response.created", sequence_number=0, response=resp)))
+        if follow:
+            item = dict(type="message", id="msg_answer", role="assistant", status="completed",
+                        content=[dict(type="output_text", text="ack")])
+        else:
+            state = self.route_states[self.sockets[ws]]
+            ws.send(json.dumps(dict(type="response.metadata", response_id=resp["id"],
+                                    headers={"x-codex-turn-state": state})))
+            calls = [dict(name="lookup", arguments=dict(key=k, version=1)) for k in ("a", "b")]
+            item = dict(type="function_call", name="workbuddy_batch", status="completed",
+                        arguments=json.dumps({"calls": calls}), call_id=f"call_outer_{attempt}", id="fc_batch")
+        ws.send(json.dumps(dict(type="response.output_item.done", sequence_number=1,
+                                item=item, output_index=0)))
         resp.update(status="completed", output=[item],
                     usage=dict(input_tokens=4, output_tokens=3, total_tokens=7))
         ws.send(json.dumps(dict(type="response.completed", sequence_number=2, response=resp)))
@@ -227,6 +258,8 @@ def fixture(binary, tmp, key, mode, preconnect=True, upgrade=None):
         env.update(WB_RS_MOCK_WS=f"ws://{local.HOST}:{upstream}/v1/responses",
                    WB_RS_STATE=str(tmp / "state"), WB_RS_KEY=key,
                    WB_RS_PORT=str(port), WB_RS_PRECONNECT=str(int(preconnect)))
+        if mode == "admission":
+            env.update(WB_RS_UPLOAD_MS="400", WB_RS_TOOL_PROTOCOL="typed")
         proc = local.child([str(binary)], tmp, env)
         try:
             local.ready(proc, port)
@@ -388,6 +421,156 @@ def routing(client, mock):
                new_user_state_cleared=True)
 
 
+def admission_upload(client, lane, case):
+    if case == "slow_upload":
+        conn, _ = client.hold_headers(marker(15), lane)
+        with contextlib.closing(conn):
+            # The admitted upload never supplies a body. Another lane can
+            # still complete and the original connection must receive 408.
+            echo(client.post(marker(16), lane=str(uuid.uuid4())), marker(16))
+            conn.sock.settimeout(1.8)
+            try:
+                with conn.getresponse() as res:
+                    return res.status
+            except TimeoutError:
+                return 0
+    with contextlib.closing(client.connection()) as conn:
+        conn.putrequest("POST", "/v1/chat/completions")
+        for name, value in client.headers.items():
+            conn.putheader(name, value)
+        conn.putheader("X-Conversation-Id", lane)
+        conn.putheader("Content-Length", "invalid" if case == "bad_length" else str((32 << 20) + 1))
+        conn.endheaders()
+        conn.sock.settimeout(1.8)
+        try:
+            with conn.getresponse() as res:
+                return res.status
+        except TimeoutError:
+            return 0
+
+
+def open_tool_batch(client, mock):
+    lane, message = str(uuid.uuid4()), str(uuid.uuid4())
+    request = json.loads(body(marker(14), tool=True))
+    request["parallel_tool_calls"] = True
+    request["tools"][0]["function"]["parameters"] = {
+        "type": "object", "properties": {"key": {"type": "string"}, "version": {"type": "integer"}},
+        "required": ["key", "version"], "additionalProperties": False}
+    before = len(mock.observed)
+    status, first = client.tool_turn(request, lane, message)
+    check(status == 200 and first["choices"][0]["finish_reason"] == "tool_calls"
+          and len(mock.observed) == before + 1, "admission_initial_tool")
+    sock, initial = mock.observed[-1]
+    check(initial["input"][0]["tools"][0]["name"] == "workbuddy_batch", "admission_not_batch")
+    assistant = first["choices"][0]["message"]
+    calls = assistant["tool_calls"]
+    check(len(calls) == 2, "admission_wrong_call_count")
+    request["messages"].append(assistant)
+    return lane, message, request, calls, sock, before + 1
+
+
+def idle(client, mock):
+    for fault in ("close", "ping"):
+        lane, message, request, calls, sock, count = open_tool_batch(client, mock)
+        with mock.lock:
+            peer = next(conn for conn, number in mock.sockets.items() if number == sock)
+        elapsed = None
+        if fault == "ping":
+            # A nonempty random payload requires a matching pong. No client
+            # request can trigger the reply: tool results are withheld here.
+            start = time.perf_counter()
+            pong = peer.ping(secrets.token_bytes(12)).wait(3)
+            elapsed = round((time.perf_counter() - start) * 1000, 2)
+            if not pong:
+                local.emit("idle", fault=fault, passed=False, pong=False, elapsed_ms=elapsed,
+                           idle_creates=len(mock.observed) - count)
+                raise GuardFailure("missing_idle_pong")
+        else:
+            # Complete a server-side close before the client submits results.
+            peer.close(1000)
+        check(len(mock.observed) == count, "unsolicited_idle_create")
+        request["messages"].extend([
+            dict(role="tool", tool_call_id=calls[1]["id"], content="B"),
+            dict(role="tool", tool_call_id=calls[0]["id"], content="A")])
+        status, final = client.tool_turn(request, lane, message)
+        check(status == 200 and final["choices"][0]["message"]["content"] == "ack"
+              and len(mock.observed) == count + 1, "idle_followup_failed")
+        returned, wire = mock.observed[-1]
+        items = wire["input"]
+        state = wire.get("client_metadata", {}).get("x-codex-turn-state")
+        if fault == "ping":
+            safe = (sock == returned and wire.get("previous_response_id") == f"resp_admission_{count}"
+                    and state == mock.route_states[sock] and len(items) == 1
+                    and items[0].get("type") == "function_call_output"
+                    and items[0].get("call_id") == f"call_outer_{count}"
+                    and items[0].get("output") == [{"type": "input_text", "text": '["A","B"]'}])
+        else:
+            safe = (sock != returned and not wire.get("previous_response_id") and state is None
+                    and [i.get("type") for i in items] == ["message", "function_call", "function_call",
+                                                          "function_call_output", "function_call_output"]
+                    and items[0]["role"] == "user" and wire["tools"][0]["name"] == "lookup"
+                    and all(items[i+1]["call_id"] == calls[i]["id"] == items[i+3]["call_id"]
+                            and items[i+1]["name"] == "lookup" and items[i+3]["output"] == value
+                            for i, value in enumerate(("A", "B"))))
+        local.emit("idle", fault=fault, passed=safe, pong=elapsed is not None, elapsed_ms=elapsed,
+                   same_socket=sock == returned, parent=bool(wire.get("previous_response_id")),
+                   input_count=len(items), idle_creates=0, followup_creates=1)
+        check(safe, "unsafe_idle_recovery")
+
+
+def admission(client, mock):
+    # Run every case even on old binaries so a baseline records each failure.
+    passed = True
+    for case, expected in (("partial_results", 422), ("argument_spaces", None),
+                           ("argument_order", None), ("schema_order", None),
+                           ("bad_length", 400), ("oversize", 413), ("slow_upload", 408),
+                           ("changed_argument", None), ("changed_schema", None)):
+        lane, message, request, calls, sock, count = open_tool_batch(client, mock)
+        fn = request["tools"][0]["function"]
+        if case in ("argument_spaces", "argument_order", "changed_argument"):
+            for call in calls:
+                args = json.loads(call["function"]["arguments"])
+                if case == "argument_order":
+                    args = dict(reversed(args.items()))
+                elif case == "changed_argument":
+                    args["version"] = 2
+                call["function"]["arguments"] = json.dumps(
+                    args, separators=(",", ":"), indent=2 if case == "argument_spaces" else None)
+        if case == "schema_order":
+            props = fn["parameters"]["properties"]
+            fn["parameters"]["properties"] = dict(reversed(props.items()))
+        if case == "changed_schema":
+            fn["parameters"]["properties"]["version"]["description"] = "new constraint"
+        # Return the second call first, preserving correlation by call ID.
+        request["messages"].append(dict(role="tool", tool_call_id=calls[1]["id"], content="B"))
+        rejected = None
+        if case == "partial_results":
+            rejected, _ = client.tool_turn(request, lane, message)
+        elif expected is not None:
+            rejected = admission_upload(client, lane, case)
+        request["messages"].append(dict(role="tool", tool_call_id=calls[0]["id"], content="A"))
+        status, final = client.tool_turn(request, lane, message)
+        answered = status == 200 and final["choices"][0]["message"]["content"] == "ack"
+        returned, follow = mock.observed[-1]
+        linked = follow.get("previous_response_id") == f"resp_admission_{count}"
+        state = follow.get("client_metadata", {}).get("x-codex-turn-state")
+        items = follow["input"]
+        on_wire = len(mock.observed) == count + 1 + int(case == "slow_upload")
+        if case in ("changed_argument", "changed_schema"):
+            valid = not follow.get("previous_response_id") and state is None and len(items) > 1
+        else:
+            valid = (returned == sock and linked and state == mock.route_states[sock] and len(items) == 1
+                     and items[0].get("call_id") == f"call_outer_{count}"
+                     and items[0].get("type") == "function_call_output"
+                     and items[0].get("output") == [{"type": "input_text", "text": '["A","B"]'}])
+        ok = expected == rejected and answered and on_wire and valid
+        local.emit("admission", case=case, passed=ok, rejection=rejected, same_socket=returned == sock,
+                   parent=linked, state_restored=state == mock.route_states[sock],
+                   input_count=len(items), no_replay=on_wire, answered=answered)
+        passed &= ok
+    check(passed, "admission_regression")
+
+
 def dial_test(binary, tmp, key):
     # Delay the HTTP upgrade only. Time the application request separately
     # and require exactly one create, even if the caller joins a pending dial.
@@ -423,6 +606,12 @@ def run(args):
         with fixture(binary, tmp, key, "order") as (client, mock):
             ordering(client, mock)
         receipts(binary, tmp, key)
+        if args.idle:
+            with fixture(binary, tmp, key, "idle") as (client, mock):
+                idle(client, mock)
+        if args.admission:
+            with fixture(binary, tmp, key, "admission") as (client, mock):
+                admission(client, mock)
         if args.routing:
             with fixture(binary, tmp, key, "routing") as (client, mock):
                 routing(client, mock)
@@ -448,6 +637,8 @@ if __name__ == "__main__":
     parser.add_argument("--reaper", action="store_true", help="test a live parent across an idle sweep")
     parser.add_argument("--dial", action="store_true", help="compare delayed upgrades with and without preconnect")
     parser.add_argument("--routing", action="store_true", help="check routing headers and tool-turn isolation")
+    parser.add_argument("--admission", action="store_true", help="check admission errors and continuation safety")
+    parser.add_argument("--idle", action="store_true", help="check idle ping and server close during tool calls")
     try:
         run(parser.parse_args())
     except Exception as exc:
