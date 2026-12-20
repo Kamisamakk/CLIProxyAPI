@@ -1,8 +1,21 @@
 # WorkBuddy Rust Bridge
 
-**2.0.2** · [续轮首字分段报告](FOLLOWUP_CN.md) · [Windows x64 下载](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [架构图](ARCHITECTURE_CN.md) · [三端报告](NETWORK_CN.md) · [English](README.md)
+**2.0.3** · [首轮实测](FIRST_TURN_CN.md) · [续轮首字分段报告](FOLLOWUP_CN.md) · [Windows x64 下载](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [架构图](ARCHITECTURE_CN.md) · [三端报告](NETWORK_CN.md) · [English](README.md)
 
 一个 Rust 进程在 `127.0.0.1:8318` 为 WorkBuddy 提供 Chat Completions 接口。默认直连 Codex，保留 WebSocket 长连接、上下文增量和工具续接。可按模型名显式接入其他 OpenAI 兼容服务。WorkBuddy 负责工具授权和执行。
+
+## 首轮生成 · 2.0.3
+
+同账号、同代理、GPT-6.3 Astra、max 推理、默认额度。两组配对的首字中位数如下。原生线程准备单独计时。两端系统指令正文和任务历史相同，原生另带内建工具与环境。
+
+| 场景 | Rust 2.0.3 | 原生 Codex CLI 0.177.4 |
+|---|---:|---:|
+| 客户端未注册工具 | 3.850 s | 3.091 s |
+| 客户端注册同一个查表工具 | 2.636 s | 2.270 s |
+
+没有观察到稳定的 2.5 秒本地等待。修复等价默认参数意外中断上下文续接的问题。回环验证中，首轮显式 auto、下一轮省略时，续轮 JSON 从 53,734 降到 874 字节。没有增加生产预热调用或虚构工具。
+
+[请求对照和单变量实验](FIRST_TURN_CN.md) · [43 次实验](bench/results/v2.0.3/ablation.csv) · [10 次验收](bench/results/v2.0.3/acceptance.csv)
 
 ## Go、Rust 和原生 Codex · 2.0.2
 

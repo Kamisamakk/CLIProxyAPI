@@ -1,4 +1,4 @@
-# WorkBuddy Rust Bridge 2.0.2 单进程架构
+# WorkBuddy Rust Bridge 2.0.3 单进程架构
 
 [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [三端实测](NETWORK_CN.md)
 
@@ -39,6 +39,10 @@ flowchart TD
 - [拨号](src/transport/dial.rs)分开测量 TCP、代理隧道、TLS 和 WebSocket 升级。[慢连接处理](src/transport/slow.rs)只对已有人等待的代理连接，在建立 TLS 超过阈值时允许一个备用隧道。等待中的预连接在被领取后才有资格触发该动作。竞争结束后才写入授权头，只有一个连接可用于发送请求。
 - [底层计数器](src/transport/wire.rs)不保留流量内容，按次记录发送字节、耗时和底层首个读取时刻。连接再次被同一会话领取时重置每次提交的观测值。传输统计不作为事件校验或重试依据。
 - [上游发送](src/transport/upstream.rs)只对协商成功的 WS 使用压缩。大帧压缩使用受限的计算资源。写入状态不明时终止请求，保留 64 MiB 帧和消息上限。
+
+## 首轮与上下文复用
+
+[Astra 首轮协议](FIRST_TURN_CN.md)对无工具纯文本的省略选择与显式 auto 使用同一 Lite 路径。[选项校验](src/protocol/options.rs)先检查客户端参数，再对实际模型选项、完整工具清单和协议生成连续性证明。不能用流式开关、空数组和等价上限字段的表示差异推翻有效的历史。显式禁用工具、变更上限或改变推理参数仍需重建。持久防重凭据与连续性证明相互独立。
 
 ## 续轮计时
 

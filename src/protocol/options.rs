@@ -90,3 +90,36 @@ pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value>
     }
     Ok(out)
 }
+
+/// Hash the validated, effective generation options *before* inserting the
+/// input, parent or per-turn IDs. This is an in-memory continuation proof,
+/// never an alternate idempotency key. All request fields must already have
+/// passed request_options and Tools::parse.
+pub(super) fn continuation_key(
+    request: &Value,
+    envelope: &Value,
+    protocol: super::ToolWire,
+    lite_text: bool,
+    batch_capable: bool,
+) -> super::Fingerprint {
+    use crate::history::feed;
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    // The envelope includes resolved effort, model, tier, token limit, cache
+    // key and parallel policy. Downstream stream options cannot change it.
+    feed(&mut hash, envelope, false);
+    // Retain the complete inventory including schema and the original order.
+    // Empty tools and an omitted inventory have identical wire semantics.
+    let inventory = request
+        .get("tools")
+        .filter(|t| t.as_array().is_some_and(|v| !v.is_empty()));
+    feed(&mut hash, inventory.unwrap_or(&Value::Null), false);
+    // Lite text always emits auto. Keep explicit choices distinct everywhere
+    // else: a recovered tool history may require the ordinary function route.
+    if !lite_text {
+        feed(&mut hash, &request["tool_choice"], false);
+    }
+    hash.update([protocol as u8, u8::from(lite_text), u8::from(batch_capable)]);
+    hash.finalize().into()
+}

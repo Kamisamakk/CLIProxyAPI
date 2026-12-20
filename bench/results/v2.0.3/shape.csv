@@ -1,0 +1,5 @@
+event,client,toggle,warmups,warm_items,same_cache,parent_on_first,system_matches,history_matches,question_matches,system_bytes,extra_developer,extra_user,tool_items,namespaces,nested_tools,declaration_bytes,message_ids,max_effort,summary_auto,all_turns,low_verbosity,explicit_default,parallel,auto_choice,first_bytes,next_bytes,next_parent,next_items
+shape,native,False,1,0,True,False,True,True,True,201,3,1,1,3,12,17390,8,True,True,True,True,False,False,True,76311,1837,True,1
+shape,rust,False,0,0,True,False,True,True,True,201,0,0,0,0,0,0,0,True,True,True,True,True,False,True,53529,874,True,1
+shape,previous,True,0,0,True,False,True,True,True,201,0,0,0,0,0,0,0,True,True,False,False,True,False,True,53198,53734,False,6
+shape,rust,True,0,0,True,False,True,True,True,201,0,0,0,0,0,0,0,True,True,True,True,True,False,True,53529,874,True,1

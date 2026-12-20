@@ -181,7 +181,9 @@ impl History {
             && request
                 .get("tools")
                 .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-            && request.get("tool_choice").is_none()
+            && request
+                .get("tool_choice")
+                .is_none_or(|choice| choice == "auto")
             && historical_ids.is_empty()
             && messages.iter().all(|m| {
                 let c = &m["content"];
@@ -197,29 +199,10 @@ impl History {
                             })
                     })
             });
-        let mut options = Sha256::new();
-        let mut fields: Vec<_> = request
-            .as_object()
-            .ok_or("invalid Chat request")?
-            .iter()
-            .collect();
-        fields.sort_unstable_by_key(|(name, _)| *name);
-        for (name, value) in fields {
-            // These are downstream-only presentation switches. They must
-            // never discard a verified model-side reasoning continuation.
-            if !matches!(name.as_str(), "messages" | "stream" | "stream_options") {
-                feed(&mut options, &Value::String(name.clone()), false);
-                feed(&mut options, value, false);
-            }
-        }
-        feed(&mut options, &wire["prompt_cache_key"], false);
-        feed(&mut options, &json!(protocol as u8), false);
-        // A new image can change the wire policy even when the client's
-        // explicit options are unchanged. Never mix the two parent modes.
-        options.update([u8::from(lite_text)]);
+        let options = options::continuation_key(request, &wire, protocol, lite_text, tools.batch);
         let mut proof = Proof {
             turn: uuid::Uuid::new_v4(),
-            options: options.finalize().into(),
+            options,
             prefix,
             count: messages.len(),
             batch: tools.batch,

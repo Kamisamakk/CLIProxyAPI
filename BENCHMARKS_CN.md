@@ -1,6 +1,6 @@
 # WorkBuddy Rust Bridge 2.0.0 实测
 
-最新的 [2.0.2 出站代理与首帧实测](NETWORK_CN.md)和 [2.0.1 续轮首字分段实测](FOLLOWUP_CN.md)单独列出。以下为 2.0.0 的三端完整对照。
+最新的 [2.0.3 首轮生成实验](FIRST_TURN_CN.md)、[2.0.2 出站代理与首帧实测](NETWORK_CN.md)和 [2.0.1 续轮首字分段实测](FOLLOWUP_CN.md)单独列出。以下为 2.0.0 的三端完整对照。
 
 [中文首页](README_CN.md) · [单进程架构](ARCHITECTURE_CN.md) · [27 条脱敏记录](bench/results/go-rust-codex.csv) · [工具回传分解](bench/results/tool-handoff.csv) · [复现方法](USAGE_CN.md#三端线上对照)
 

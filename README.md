@@ -1,8 +1,21 @@
 # WorkBuddy Rust Bridge
 
-**2.0.2** · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](NETWORK_CN.md)
+**2.0.3** · [First-turn results](FIRST_TURN_CN.md) · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](NETWORK_CN.md)
 
 One Rust process exposes Chat Completions on `127.0.0.1:8318`. The default Codex adapter keeps session-owned WebSockets and verified incremental context. Optional OpenAI-compatible endpoints use explicit model names and independent HTTP pools. WorkBuddy authorizes and executes tools.
+
+## First-turn study · 2.0.3
+
+Median time to first text across two matched groups. GPT-6.3 Astra, max reasoning and the default tier on the same account and proxy. Native thread preparation is measured separately. Native Codex adds internal tools and environment context to the same logical task.
+
+| Client inventory | Rust 2.0.3 | Native Codex CLI 0.177.4 |
+|---|---:|---:|
+| No client tools | 3.850 s | 3.091 s |
+| Same lookup function | 2.636 s | 2.270 s |
+
+2.0.3 preserves verified continuations across equivalent default options. With explicit auto and an empty tool list on turn one and implicit defaults on turn two, follow-up JSON dropped from 53,734 to 874 bytes on loopback. No synthetic tools or additional warm-up calls are enabled in production.
+
+[First-turn report](FIRST_TURN_CN.md) · [43 trials](bench/results/v2.0.3/ablation.csv) · [10 verification requests](bench/results/v2.0.3/acceptance.csv)
 
 ## Go vs. Rust vs. native Codex · 2.0.2
 

@@ -1,0 +1,11 @@
+group,position,client,case,dynamic,setup_ms,first_text_ms,total_ms,service_ms,warm_server_ms,submitted_us,wire_bytes,input_tokens,cached_tokens,output_tokens,reasoning_tokens,parent,calls,exact
+1,1,rust,text1,False,0.0,5862.75,5922.05,4417.842,,1062611,35639,27212,0,33,21,False,0,True
+1,1,rust,text2,False,0,1992.42,2075.21,1581.04,,535,671,27260,27209,10,0,True,0,True
+1,2,native,text1,True,858.43,2073.3,2097.11,1488.579,37.437,,,32195,0,10,0,False,0,True
+1,3,native,text1,False,5012.62,3273.36,3341.11,1739.511,39.122,,,32154,3968,10,0,False,0,True
+1,3,native,text2,False,0,2160.16,2268.03,1730.611,,,,32179,32151,10,0,True,0,True
+1,4,rust,text1,True,0.0,2341.0,2382.88,1991.781,,926,35999,27388,0,10,0,False,0,True
+2,1,native,text1,True,657.38,2466.22,2533.7,1617.781,38.175,,,32263,0,10,0,False,0,True
+2,2,rust,text1,True,0.0,2930.86,3029.57,2378.166,,871,36062,27456,0,10,0,False,0,True
+2,3,rust,text1,False,0.0,1836.89,1894.78,1453.152,,840,35708,27280,0,10,0,False,0,True
+2,4,native,text1,False,643.04,2908.62,2987.94,2178.73,37.345,,,32222,3968,10,0,False,0,True

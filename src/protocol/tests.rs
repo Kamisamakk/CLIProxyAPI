@@ -621,3 +621,69 @@ fn lite_text_blocks_keep_policy_but_images_start_a_full_request() {
     assert_eq!(p.wire["input"][3]["content"][1]["type"], "input_image");
     assert!(p.wire["reasoning"].get("context").is_none());
 }
+
+#[test]
+fn explicit_auto_and_empty_tools_preserve_a_verified_text_parent() {
+    for reverse in [false, true] {
+        let mut plain = request();
+        let mut explicit = plain.clone();
+        explicit["tools"] = json!([]);
+        explicit["tool_choice"] = json!("auto");
+        explicit["service_tier"] = json!("default");
+        explicit["n"] = json!(1);
+        let mut history = History::default();
+        if reverse {
+            std::mem::swap(&mut plain, &mut explicit);
+        }
+        let start = history.prepare(&plain, "demo").unwrap();
+        assert_eq!(start.wire["reasoning"]["context"], "all_turns");
+        assert_eq!(start.wire["tool_choice"], "auto");
+        assert!(start.wire.get("tools").is_none());
+        let a = json!({"role":"assistant","content":"first"});
+        history.commit(start, "resp_1", &a, None);
+        explicit["messages"]
+            .as_array_mut()
+            .unwrap()
+            .extend([a, json!({"role":"user","content":"next"})]);
+        let delta = history.prepare(&explicit, "demo").unwrap();
+        assert_eq!(delta.mode, "delta");
+        assert_eq!(delta.wire["previous_response_id"], "resp_1");
+        assert_eq!(delta.wire["input"].as_array().unwrap().len(), 1);
+        assert_eq!(delta.wire["reasoning"]["effort"], "max");
+        assert_eq!(delta.wire["tool_choice"], "auto");
+        assert!(delta.allowed.is_empty());
+        explicit["tool_choice"] = json!("none");
+        let blocked = history.prepare(&explicit, "demo").unwrap();
+        assert_eq!(blocked.mode, "full");
+        assert_eq!(blocked.wire["tool_choice"], "none");
+        assert!(blocked.wire.get("previous_response_id").is_none());
+    }
+}
+
+#[test]
+fn token_limit_aliases_share_only_identical_effective_settings() {
+    let mut r = request();
+    let mut h = History::default();
+    let p = h.prepare(&r, "demo").unwrap();
+    let a = json!({"role":"assistant","content":"ok"});
+    h.commit(p, "resp_a", &a, None);
+    r["messages"]
+        .as_array_mut()
+        .unwrap()
+        .extend([a, json!({"role":"user","content":"next"})]);
+    r.as_object_mut().unwrap().remove("max_tokens");
+    r["max_output_tokens"] = json!(128000);
+    assert_eq!(h.prepare(&r, "demo").unwrap().mode, "delta");
+    for (key, v) in [
+        ("max_output_tokens", json!(129)),
+        ("reasoning_effort", json!("high")),
+        ("tools", json!([tool("lookup")])),
+        ("model", json!("gpt-6.2-astra")),
+    ] {
+        let mut changed = r.clone();
+        changed[key] = v;
+        assert_eq!(h.prepare(&changed, "demo").unwrap().mode, "full");
+    }
+    r["max_tokens"] = json!(123);
+    assert!(h.prepare(&r, "demo").is_err());
+}
