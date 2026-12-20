@@ -2,7 +2,24 @@
 
 本分支 `codex/workbuddy-next` 合入了 [CLIProxyAPI v8.1.32](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.32)。需要保持原缓存键行为时，可选 [基于 v8.1.31 的连接复用版](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-h2)。两版都沿用 WorkBuddy 的 OpenAI Chat Completions 流式接口。
 
-## 本次迭代
+## WebSocket 长连接与增量上下文
+
+WorkBuddy 仍发送完整的 Chat Completions 历史。桥接只为可验证的 WorkBuddy 对话保留上游 Responses WebSocket，最多 16 条连接，空闲 150 秒后回收。账号、授权、模型、代理、调用方和对话共同决定连接归属。每条连接只处理一个正在生成的回复。遇到并行分支或容量已满时，新请求走独立的 HTTP/2 流，不等待原分支输出。
+
+| 日志模式 | 上游发送的内容 |
+|---|---|
+| `full` | 完整请求。首次、重连、参数或历史变化时使用 |
+| `delta` | 上一条成功响应的 ID 和新增用户消息 |
+| `tool_delta` | 上一条成功响应的 ID 和完整的一组新增工具结果，按调用 ID 对齐 |
+| `http` | HTTP 后备通道，发送完整历史 |
+
+续接记录只保留响应 ID、计数和摘要。桥接核对完整历史前缀、可见输出以及工具定义、模型、推理档等非输入参数。工具调用按原 ID 分发给客户端，支持交错参数片段和乱序返回。仅在所有调用都恰好返回一次时进行工具增量续接。工具权限、执行及副作用仍由 WorkBuddy 管理。
+
+如果上游明确报告上一条响应不存在，且此轮还没有可见输出或工具事件，桥接可以退回完整 HTTP 请求。写入或读取时断线且送达状态未知，桥接不主动重放。取消或未正常结束的轮次会关闭对应连接。
+
+进程环境变量 `CLIPROXY_WORKBUDDY_TRANSPORT` 留空即启用上述策略。设为 `ws-full` 可保留连接并逐轮发送完整历史，设为 `http` 可关闭此分支对 WorkBuddy 的自动 WebSocket 路由。原有显式上游协议配置仍按其规则执行。
+
+## HTTP 后备与缓存
 
 同一路由的多个请求同时到达时，可以共用第一次建连。等待只覆盖代理拨号、TLS 握手和协议协商。取得 HTTP/2 连接后，各自发送独立的 POST，无需等前一轮模型输出。不同账号或代理独立建连。遇到取消、连接不可用、并发流已满或仅支持 HTTP/1.1 时，调用方可以退出等待或另建连接。
 
@@ -12,7 +29,7 @@ WorkBuddy 发来的合法 `X-Conversation-Id` 可用于区分同一调用方的�
 
 - 下游使用 `POST /v1/chat/completions`、`stream: true`，发送 `X-Client-Product: WorkBuddy`，模型名以 `gpt-` 开头。
 - 上游使用原有 Codex OAuth 凭据和标准 Responses 地址。代理、凭据 ID、账号或授权变化后重新建连。HTTP/1.1 协商沿用原逻辑。
-- 连接池最多保存 8 个路由，连接空闲 35 秒后回收。取消单个流不强制关闭其他流，传输层不自行重放 POST。
+- HTTP/2 连接池最多保存 8 个路由，连接空闲 35 秒后回收。取消单个流不强制关闭其他流，传输层不自行重放 POST。
 - 保留现有推理档位、服务层级、工具和输出预算。首次连接仍需握手，模型推理、工具耗时和上下文长度仍会影响首字时间。
 
 ## 构建与检查
@@ -22,7 +39,7 @@ WorkBuddy 发来的合法 `X-Conversation-Id` 可用于区分同一调用方的�
 ```sh
 go mod verify
 go test ./internal/runtime/executor/helps -run 'Test(WorkBuddy|NewUtlsHTTPClient|UtlsRoundTripper|FallbackRoundTripper)' -count=1
-go test ./internal/runtime/executor -run '^TestCodex(PromptCache|ExecutorCacheHelper|UpstreamCompression|Executor_Compress|CompressionContentEncoding)' -count=1
+go test ./internal/runtime/executor -run '^Test(WorkBuddy|Codex(PromptCache|ExecutorCacheHelper|UpstreamCompression|Executor_Compress|CompressionContentEncoding))' -count=1
 go build -trimpath -o cli-proxy-api-wb ./cmd/server
 ```
 
@@ -30,7 +47,7 @@ Windows 可将输出名设为 `cli-proxy-api-wb.exe`。先在空闲的本机端�
 
 ## 配置与验证
 
-下列是可选的请求压缩配置片段。合并到原有配置相应层级，保留原有认证、代理和端口设置。
+下列是可选的 HTTP 请求压缩配置片段。WebSocket 独立协商消息压缩。合并到原有配置相应层级，保留原有认证、代理和端口设置。
 
 ```yaml
 upstream:
@@ -39,7 +56,7 @@ upstream:
     upstream-request-compression-min-bytes: 16384
 ```
 
-在同一会话连续发送两个请求。应用日志中 `workbuddy-h2` 的 `reused=true` 表示复用成功。查看 `setup_ms` 了解连接准备耗时，`headers_ms` 包含连接准备和获取上游响应头的时间。两者都不等于用户看到首个内容片段的时间。客户端应另测首字、首个工具调用、完整结束、缓存命中和错误率。
+在同一会话连续发送两个请求。应用日志中 `workbuddy-ws` 或 `workbuddy-h2` 的 `reused=true` 表示复用成功。`full_bytes` 和 `wire_bytes` 分别为原始完整数据和实际构造的 WebSocket JSON 长度，均未计算网络压缩和协议开销。`setup_ms` 记录连接准备耗时。客户端应另测首字、首个工具调用、完整结束、缓存命中和错误率。
 
 ## 复现关键场景
 
@@ -47,8 +64,14 @@ upstream:
 2. 用同一调用方按 A、B、A 顺序发送三次请求。A 和 B 各使用一个固定的会话 UUID，省略显式缓存键和其他会话标识。前后两次 A 的缓存键应相同且与 B 不同。测试代码也覆盖替换调用方、子代理、无效标识与显式覆盖。
 3. 对照测试时固定模型、推理档位、工具定义、输入长度、输出预算和服务层级。冷启动与已建连请求分别统计。只记录时延、字节数、命中率和状态，不发布请求全文或授权文件。
 
-## 技术取舍
+## 原生客户端配对测速
 
-这个分支仍逐轮转发完整上下文。[原生 Codex 客户端](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) 还可以在同一 WebSocket 上验证请求前缀、关联上一轮响应并只发送增量。WorkBuddy 的 Chat Completions 消息需要额外的历史和工具结果校验。请勿直接在不同会话间复用响应 ID。
+需要已经登录的 Codex CLI、Python 3.10+ 和运行中的本地桥接。在当前进程环境中提供本机桥接客户端密钥 `WB_BENCH_KEY`。以下命令会产生真实请求并消耗正常额度。脚本固定 `default` 服务层级。
 
-后续可参考 [Chat Completions 增量续接](https://github.com/10/chatgpt-codex-proxy/blob/main/docs/TRANSLATION.md#implicit-continuation) 和 [CLIProxyAPI 的工具循环方案](https://github.com/router-for-me/CLIProxyAPI/pull/7807)。候选实现需要先核对账号、工具定义、模型、推理档和完整前缀。对话分叉、压缩、连接丢失或前缀不匹配时，发送前回到完整上下文路径。若已有流式输出或工具调用，则不能盲目重放。
+```sh
+python -B test/workbuddy_latency.py --mode paired --effort max --pairs 4 --turns 3 --rows 1800 --seed 261221 --port 8317
+```
+
+每组交替首发客户端，使用相同的合成指令、历史、问题和预期答案。原生端通过常驻 Codex app-server 创建临时线程，单列线程初始化时间。桥接端直接调用 WorkBuddy 的 HTTP 接口，跳过界面。两边内置工具与环境不同，应同时查看实际输入 token。正文首字指首个非空正文片段，不含心跳、思考摘要和 HTTP 响应头。
+
+协议设计可对照 [Codex 客户端](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs)、[Chat Completions 增量续接](https://github.com/10/chatgpt-codex-proxy/blob/main/docs/TRANSLATION.md#implicit-continuation) 和 [CLIProxyAPI 工具循环方案](https://github.com/router-for-me/CLIProxyAPI/pull/7807)。
