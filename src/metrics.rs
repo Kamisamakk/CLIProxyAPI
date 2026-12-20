@@ -17,17 +17,18 @@ pub struct Sample {
     pub server_ms: Option<u64>,
 }
 
+type Window = VecDeque<(String, Sample)>;
 #[derive(Default)]
-pub struct ToolStats(Mutex<HashMap<Hash, VecDeque<Sample>>>);
+pub struct ToolStats(Mutex<HashMap<Hash, Window>>);
 
 impl ToolStats {
-    pub fn observe(&self, caller: Hash, sample: Sample) {
+    pub fn observe(&self, caller: Hash, provider: &str, sample: Sample) {
         let Ok(mut map) = self.0.lock() else { return };
         let window = map.entry(caller).or_default();
         if window.len() == WINDOW {
             window.pop_front();
         }
-        window.push_back(sample);
+        window.push_back((provider.to_owned(), sample));
     }
 
     pub fn snapshot(&self, caller: &Hash) -> Value {
@@ -37,6 +38,21 @@ impl ToolStats {
             .ok()
             .and_then(|m| m.get(caller).cloned())
             .unwrap_or_default();
+        let mut groups: HashMap<&str, Vec<Sample>> = HashMap::new();
+        for (k, v) in &samples {
+            groups.entry(k).or_default().push(*v)
+        }
+        let all: Vec<_> = samples.iter().map(|(_, s)| *s).collect();
+        let mut total = Self::describe(&all);
+        total["providers"] = Value::Object(
+            groups
+                .into_iter()
+                .map(|(key, v)| (key.to_owned(), Self::describe(&v)))
+                .collect(),
+        );
+        total
+    }
+    fn describe(samples: &[Sample]) -> Value {
         let stats = |f: fn(&Sample) -> Option<u64>| {
             let mut v: Vec<_> = samples.iter().filter_map(f).collect();
             v.sort_unstable();
@@ -66,6 +82,7 @@ mod tests {
         for i in 0..=WINDOW as u64 {
             s.observe(
                 [1; 32],
+                "mock",
                 Sample {
                     delta: i > 0,
                     queued_ms: 0,

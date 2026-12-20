@@ -1,79 +1,64 @@
-//! A terminal handoff is encoded and validated before a durable reservation
-//! is committed. The client gets no tool bytes until that commit succeeds.
-use super::{Attempt, Turn, timing::Timing};
+//! Terminal validation, commitment and release are shared across providers.
+use super::{Turn, timing::Timing};
 use crate::{
     Failure,
-    events::Completed,
-    state::Link,
-    transport::{self, Upstream},
+    core::{Delta, Terminal},
+    providers::Exchange,
 };
 use bytes::Bytes;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::time::Instant;
-
-pub(super) fn encode_sse(chunks: &[Value]) -> Result<Vec<u8>, Failure> {
-    let mut bytes = Vec::new();
-    for c in chunks {
-        bytes.extend_from_slice(b"data: ");
-        serde_json::to_writer(&mut bytes, c).map_err(|_| "stream_encode_failed")?;
-        bytes.extend_from_slice(b"\n\n");
-    }
-    Ok(bytes)
-}
 impl Turn {
     pub(super) async fn finish(
         &mut self,
-        mut a: Attempt,
+        a: Exchange,
         t: &Timing,
-        chunks: &[Value],
-        end: Completed,
+        deltas: &[Delta],
+        end: Terminal,
     ) -> Result<Bytes, Failure> {
-        if !a
-            .plan
-            .validate_delivery(&end.assistant, end.outer_id.as_deref())
-        {
-            return Err("invalid_tool_call");
-        }
-        let last = chunks.last().ok_or("missing_terminal")?;
+        a.validate(&end)?;
         let tools = end.assistant["tool_calls"].as_array().map_or(0, Vec::len);
         let checked = self.started.elapsed().as_micros();
         let bytes = if self.stream {
-            let mut data = encode_sse(chunks)?;
-            data.extend_from_slice(b"data: [DONE]\n\n");
-            data
+            self.output_id.sse(deltas, Some(&end))?
         } else {
-            let reply = json!({
-                "id":last["id"],"created":last["created"],"object":"chat.completion",
-                "model":self.model,"service_tier":last["service_tier"],
-                "choices":[{"index":0,"message":end.assistant,"finish_reason":last["choices"][0]["finish_reason"]}],
-                "usage":last["usage"]
-            });
-            serde_json::to_vec(&reply).map_err(|_| "stream_encode_failed")?
+            self.output_id.response(&end, tools)?
         };
-        if tools > 0
-            && let Some(lease) = self.lease.take()
-        {
-            lease.mark().await?;
+        let binding = if tools > 0 && self.id.persistent {
+            let route = self.route.scope(&self.model);
+            let ids: Vec<_> = end.assistant["tool_calls"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| crate::state::Binding::key(&self.id.lane, c["id"].as_str().unwrap()))
+                .collect();
+            let claim = crate::state::Binding {
+                route,
+                owner: a.owner(route),
+                group: crate::state::Binding::group(&ids),
+            };
+            Some((claim, ids))
+        } else {
+            None
+        };
+        let pending = binding.as_ref().map(|v| v.0);
+        if tools > 0 {
+            self.app
+                .receipts
+                .release(self.lease.take(), binding)
+                .await?;
         }
-        self.record(&a, t, tools, checked, &last["usage"]);
-        if self.id.persistent
-            && let Upstream::Ws(mut socket) = a.upstream
-        {
-            if tools > 0 {
-                socket.turn_state = a.events.turn_state.take();
-            }
-            a.history.commit(
-                a.plan,
-                &end.response_id,
-                &end.assistant,
-                end.outer_id.as_deref(),
-            );
-            self.session.link = Some(Link {
-                socket: transport::Parked::new(*socket),
-                history: a.history,
-                last_id: end.response_id,
-                route: a.route,
-            });
+        self.record(
+            &a,
+            t,
+            tools,
+            checked,
+            end.usage.as_ref().unwrap_or(&Value::Null),
+        );
+        if self.id.persistent {
+            self.ticket.record(self.id.lane, pending.map(|b| b.group));
+            self.session.pending = pending;
+            a.commit(&mut self.session, &end, tools);
         }
         self.session.idle_from = Some(Instant::now());
         Ok(Bytes::from(bytes))

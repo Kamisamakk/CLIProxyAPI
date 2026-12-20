@@ -1,7 +1,8 @@
 //! A turn owns one upstream read. Only an explicit pre-output parent
 //! rejection permits a single full recovery, pinned to the original route.
-use super::{Turn, delivery::encode_sse, timing::Timing};
+use super::{Turn, timing::Timing};
 use crate::Failure;
+use crate::{core::DecodeError, providers::Exchange};
 use async_stream::stream;
 use bytes::Bytes;
 use serde_json::Value;
@@ -12,13 +13,13 @@ impl Turn {
             let mut retry = None;
             let mut exposed = false;
             'attempts: loop {
-                let mut a = match self.begin(retry).await {
+                let mut a = match Exchange::start(&mut self,retry).await {
                     Ok(attempt) => attempt,
                     Err(e) => { yield Err(e); return; }
                 };
                 // Retain the original body only while an explicit parent rejection
                 // can still require replay. It never enters the idle session.
-                if a.previous.is_none() {
+                if !a.can_rebuild() {
                     self.req = Value::Null;
                 }
                 let mut timing=Timing::start(&self);
@@ -29,7 +30,7 @@ impl Turn {
                     let raw = {
                         // A local SSE heartbeat must not reset the upstream idle
                         // timer or cancel a partly received upstream frame.
-                        let read = tokio::time::timeout(Duration::from_secs(300), a.upstream.next_frame());
+                        let read = tokio::time::timeout(Duration::from_secs(300), a.next_frame());
                         tokio::pin!(read);
                         loop {
                             tokio::select! {
@@ -45,26 +46,25 @@ impl Turn {
                         }
                     };
                     timing.received();
-                    let step = match self.app.work.run(raw.len() >= 256 << 10,||a.events.push(&raw)).await {
+                    let step = match self.app.work.run(raw.len() >= 256 << 10,||a.decode(&raw)).await {
                         Ok(s) => s,
-                        Err(e) if e == "previous_response_not_found" && a.previous.is_some() && retry.is_none() && !exposed => {
-                            retry = Some(a.route);
-                            continue 'attempts;
+                        Err(DecodeError::MissingParent(route)) if retry.is_none() && !exposed => {
+                            retry=Some(route);continue 'attempts;
                         }
-                        Err(e) => { yield Err(e); return; }
+                        Err(DecodeError::MissingParent(_))=>{yield Err("wrong_parent");return;}
+                        Err(DecodeError::Failed(e))=>{yield Err(e);return;}
                     };
-
-                    timing.observe(&self,&a,&step.chunks);
-                    if !step.chunks.is_empty(){
+                    timing.observe(&self,&a,&step.deltas);
+                    if !step.deltas.is_empty(){
                         self.req=Value::Null;
                         exposed=true;
                     }
-                    if let Some(end)=step.done{
-                        yield self.finish(a,&timing,&step.chunks,end).await;
+                    if let Some(end)=step.terminal{
+                        yield self.finish(a,&timing,&step.deltas,end).await;
                         return;
                     }
-                    if self.stream && !step.chunks.is_empty(){
-                        match encode_sse(&step.chunks){
+                    if self.stream && !step.deltas.is_empty(){
+                        match self.output_id.sse(&step.deltas,None){
                             Ok(bytes)=>yield Ok(Bytes::from(bytes)),
                             Err(e)=>{yield Err(e);return;}
                         }

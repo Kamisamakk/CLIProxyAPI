@@ -3,7 +3,7 @@ use super::Turn;
 use crate::{
     Failure,
     app::Shared,
-    config::{Hash, MODELS},
+    config::Hash,
     events,
     history::Summary,
     state::{Identity, Session},
@@ -13,6 +13,7 @@ use http::HeaderMap;
 use std::time::Instant;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit};
 pub struct Admission {
+    pub ticket: super::Ticket,
     pub app: Shared,
     pub id: Identity,
     pub caller: Hash,
@@ -25,6 +26,7 @@ pub struct Admission {
 impl Turn {
     pub async fn admit(a: Admission, headers: HeaderMap, body: Bytes) -> Result<Self, Failure> {
         let Admission {
+            ticket,
             app,
             id,
             caller,
@@ -35,16 +37,13 @@ impl Turn {
             heavy,
         } = a;
         let boundary = session.link.as_ref().and_then(|l| l.history.boundary());
-        let (req, model, summary, keys) = app
+        let (req, model, route, summary, keys) = app
             .work
             .run(heavy, || {
                 let req = events::parse(std::str::from_utf8(&body).map_err(|_| "invalid_json")?)
                     .map_err(|_| "invalid_json")?;
-                let model = req["model"]
-                    .as_str()
-                    .filter(|v| MODELS.contains(v))
-                    .ok_or("unknown_model")?
-                    .to_owned();
+                let model = req["model"].as_str().ok_or("unknown_model")?.to_owned();
+                let route = app.catalog.resolve(&model)?;
                 if req.get("service_tier").is_some_and(|v| v != "default") {
                     return Err("default_tier_only");
                 }
@@ -52,15 +51,29 @@ impl Turn {
                     return Err("invalid_chat_request");
                 }
                 let legacy = app.receipts.has_legacy();
+                let can_issue = req["tools"].as_array().is_some_and(|v| !v.is_empty())
+                    && req["tool_choice"] != "none";
                 let summary = Summary::scan(
                     &req["messages"],
                     boundary,
-                    Identity::needs_history(&headers),
+                    Identity::needs_history(&headers) || can_issue,
                     legacy,
                 );
                 let keys =
                     id.receipt_from(&caller, &headers, legacy.then_some(body.as_ref()), &summary)?;
-                Ok((req, model, summary, keys))
+                let keys = if keys.is_none() && can_issue {
+                    if !id.persistent {
+                        return Err("tool_identity_required");
+                    }
+                    let fingerprint = summary.receipts.ok_or("receipt_read")?.0;
+                    Some((
+                        crate::config::digest(&[&id.lane, b"tool-request-v2", &fingerprint]),
+                        Vec::new(),
+                    ))
+                } else {
+                    keys
+                };
+                Ok((req, model, route, summary, keys))
             })
             .await?;
         drop(body);
@@ -73,7 +86,36 @@ impl Turn {
             .and_then(|m| m.last())
             .filter(|m| m["role"] == "tool")
             .map(|_| caller);
+        let (bound_owner, final_bound) =
+            if id.persistent && (tool_caller.is_some() || app.catalog.has_chat()) {
+                app.work
+                    .run(heavy, || {
+                        app.receipts.check_history(
+                            &id.lane,
+                            req["messages"].as_array().unwrap(),
+                            route.scope(&model),
+                            session.pending,
+                        )
+                    })
+                    .await?
+            } else {
+                (None, false)
+            };
+        // A drain can only continue an already verified pending tool chain.
+        // New requests cannot bypass the gate with an invented tool ID.
+        if app.activity.draining().await {
+            let waiting = session
+                .pending
+                .is_some_and(|b| ticket.waiting_for(&id.lane, b.group));
+            if tool_caller.is_none() || !final_bound || !waiting {
+                return Err("draining");
+            }
+        }
         Ok(Self {
+            ticket,
+            bound_owner,
+            output_id: crate::api::render::Presenter::new(&model),
+            route,
             app,
             req,
             summary,

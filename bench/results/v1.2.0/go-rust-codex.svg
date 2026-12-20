@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1050 675" width="1050" height="675" role="img" aria-labelledby="chart-title chart-desc">
+<title id="chart-title">Go wb8, Rust 1.2.0 and native Codex CLI 0.177.4</title>
+<desc id="chart-desc">Three measurements per client for each scenario. Horizontal bars show independent median times from zero in seconds. Shorter is faster.</desc>
+<rect width="1050" height="675" rx="18" fill="#101c2a"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="40" y="45" font-size="28" fill="#f5f8fe" font-weight="700" text-anchor="start">WorkBuddy bridge and native Codex</text>
+<text x="1010" y="45" font-size="18" fill="#c0cfdd" font-weight="400" text-anchor="end">Median seconds  /  Lower is faster</text>
+<rect x="40" y="75" width="14" height="14" fill="#a9beef" rx="3"/>
+<text x="64" y="88" font-size="19" fill="#f5f8fe" font-weight="400" text-anchor="start">Go wb8</text>
+<rect x="207" y="75" width="14" height="14" fill="#50e2c4" rx="3"/>
+<text x="231" y="88" font-size="19" fill="#f5f8fe" font-weight="400" text-anchor="start">Rust 1.2.0</text>
+<rect x="393" y="75" width="14" height="14" fill="#ffc074" rx="3"/>
+<text x="417" y="88" font-size="19" fill="#f5f8fe" font-weight="400" text-anchor="start">Codex CLI 0.177.4</text>
+<text x="1010" y="89" font-size="17" fill="#adc4d9" font-weight="400" text-anchor="end">GPT-6.3 Astra  /  max  /  default</text>
+<path d="M224.0 127 V615" stroke="#35485c" stroke-width="1"/>
+<text x="224.0" y="644" font-size="17" fill="#bbcadc" font-weight="400" text-anchor="middle">0</text>
+<path d="M369.4 127 V615" stroke="#35485c" stroke-width="1"/>
+<text x="369.4" y="644" font-size="17" fill="#bbcadc" font-weight="400" text-anchor="middle">2</text>
+<path d="M514.8 127 V615" stroke="#35485c" stroke-width="1"/>
+<text x="514.8" y="644" font-size="17" fill="#bbcadc" font-weight="400" text-anchor="middle">4</text>
+<path d="M660.2 127 V615" stroke="#35485c" stroke-width="1"/>
+<text x="660.2" y="644" font-size="17" fill="#bbcadc" font-weight="400" text-anchor="middle">6</text>
+<path d="M805.6 127 V615" stroke="#35485c" stroke-width="1"/>
+<text x="805.6" y="644" font-size="17" fill="#bbcadc" font-weight="400" text-anchor="middle">8</text>
+<path d="M951.0 127 V615" stroke="#35485c" stroke-width="1"/>
+<text x="951.0" y="644" font-size="17" fill="#bbcadc" font-weight="400" text-anchor="middle">10</text>
+<text x="39" y="180" font-size="19" fill="#f5f8fe" font-weight="600" text-anchor="start">First text</text>
+<rect x="224" y="140" width="460.72" height="16" rx="3" fill="#a9beef"/>
+<text x="696.7" y="155" font-size="17" fill="#a9beef" font-weight="700" text-anchor="start">6.34</text>
+<rect x="224" y="164" width="330.44" height="16" rx="3" fill="#50e2c4"/>
+<text x="566.4" y="179" font-size="17" fill="#50e2c4" font-weight="700" text-anchor="start">4.55</text>
+<rect x="224" y="188" width="185.00" height="16" rx="3" fill="#ffc074"/>
+<text x="421.0" y="203" font-size="17" fill="#ffc074" font-weight="700" text-anchor="start">2.54</text>
+<text x="39" y="280" font-size="19" fill="#f5f8fe" font-weight="600" text-anchor="start">Follow-up text</text>
+<rect x="224" y="240" width="152.15" height="16" rx="3" fill="#a9beef"/>
+<text x="388.2" y="255" font-size="17" fill="#a9beef" font-weight="700" text-anchor="start">2.09</text>
+<rect x="224" y="264" width="144.76" height="16" rx="3" fill="#50e2c4"/>
+<text x="380.8" y="279" font-size="17" fill="#50e2c4" font-weight="700" text-anchor="start">1.99</text>
+<rect x="224" y="288" width="169.24" height="16" rx="3" fill="#ffc074"/>
+<text x="405.2" y="303" font-size="17" fill="#ffc074" font-weight="700" text-anchor="start">2.33</text>
+<text x="39" y="380" font-size="19" fill="#f5f8fe" font-weight="600" text-anchor="start">First tool call</text>
+<rect x="224" y="340" width="289.91" height="16" rx="3" fill="#a9beef"/>
+<text x="525.9" y="355" font-size="17" fill="#a9beef" font-weight="700" text-anchor="start">3.99</text>
+<rect x="224" y="364" width="185.42" height="16" rx="3" fill="#50e2c4"/>
+<text x="421.4" y="379" font-size="17" fill="#50e2c4" font-weight="700" text-anchor="start">2.55</text>
+<rect x="224" y="388" width="207.56" height="16" rx="3" fill="#ffc074"/>
+<text x="443.6" y="403" font-size="17" fill="#ffc074" font-weight="700" text-anchor="start">2.86</text>
+<text x="39" y="480" font-size="19" fill="#f5f8fe" font-weight="600" text-anchor="start">After tools</text>
+<rect x="224" y="440" width="149.67" height="16" rx="3" fill="#a9beef"/>
+<text x="385.7" y="455" font-size="17" fill="#a9beef" font-weight="700" text-anchor="start">2.06</text>
+<rect x="224" y="464" width="153.00" height="16" rx="3" fill="#50e2c4"/>
+<text x="389.0" y="479" font-size="17" fill="#50e2c4" font-weight="700" text-anchor="start">2.10</text>
+<rect x="224" y="488" width="124.97" height="16" rx="3" fill="#ffc074"/>
+<text x="361.0" y="503" font-size="17" fill="#ffc074" font-weight="700" text-anchor="start">1.72</text>
+<text x="39" y="580" font-size="19" fill="#f5f8fe" font-weight="600" text-anchor="start">Full tool task</text>
+<rect x="224" y="540" width="584.87" height="16" rx="3" fill="#a9beef"/>
+<text x="820.9" y="555" font-size="17" fill="#a9beef" font-weight="700" text-anchor="start">8.04</text>
+<rect x="224" y="564" width="375.26" height="16" rx="3" fill="#50e2c4"/>
+<text x="611.3" y="579" font-size="17" fill="#50e2c4" font-weight="700" text-anchor="start">5.16</text>
+<rect x="224" y="588" width="415.13" height="16" rx="3" fill="#ffc074"/>
+<text x="651.1" y="603" font-size="17" fill="#ffc074" font-weight="700" text-anchor="start">5.71</text>
+</g>
+</svg>

@@ -13,18 +13,12 @@ impl Events {
         if text.is_empty() {
             return;
         }
-        let delta = if reasoning {
-            json!({"role":"assistant","reasoning_content":text})
+        step.chunks.push(if reasoning {
+            crate::core::Delta::Reasoning(text.to_owned())
         } else {
             self.text.push_str(text);
-            json!({"role":"assistant","content":text})
-        };
-        step.chunks.push(self.chunk(delta, None));
-    }
-
-    fn chunk(&self, delta: Value, finish: Option<&str>) -> Value {
-        json!({"id":self.chat_id,"object":"chat.completion.chunk","model":self.model,"created":self.created,
-            "service_tier":self.tier,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
+            crate::core::Delta::Text(text.to_owned())
+        });
     }
 
     pub(super) fn finish(&mut self, resp: &Value, step: &mut Step) -> Checked<()> {
@@ -77,37 +71,24 @@ impl Events {
             Value::String(std::mem::take(&mut self.text))
         };
         let mut assistant = json!({"role":"assistant","content":content});
-        let (delta, reason) = if calls.is_empty() {
-            (json!({}), "stop")
-        } else {
-            assistant["tool_calls"] = Value::Array(calls.clone());
-            let indexed: Vec<_> = calls
-                .into_iter()
-                .enumerate()
-                .map(|(i, mut c)| {
-                    c["index"] = json!(i);
-                    c
-                })
-                .collect();
-            (
-                json!({"role":"assistant","tool_calls":indexed}),
-                "tool_calls",
-            )
-        };
-        let mut end = self.chunk(delta, Some(reason));
+        if !calls.is_empty() {
+            assistant["tool_calls"] = Value::Array(calls);
+        }
+        let mut usage = None;
         if let Some(u) = resp.get("usage").filter(|v| v.is_object()) {
             let input = u["input_tokens"].as_u64().unwrap_or(0);
             let output = u["output_tokens"].as_u64().unwrap_or(0);
-            end["usage"] = json!({"prompt_tokens":input,"completion_tokens":output,
+            usage = Some(json!({"prompt_tokens":input,"completion_tokens":output,
                 "total_tokens":u["total_tokens"].as_u64().unwrap_or(input.saturating_add(output)),
                 "prompt_tokens_details":{"cached_tokens":u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0)},
-                "completion_tokens_details":{"reasoning_tokens":u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0)}});
+                "completion_tokens_details":{"reasoning_tokens":u["output_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0)}}));
         }
-        step.chunks.push(end);
+
         step.done = Some(Completed {
             response_id: self.response_id.clone(),
             assistant,
             outer_id: outer,
+            usage,
         });
         Ok(())
     }

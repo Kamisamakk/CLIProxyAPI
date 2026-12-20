@@ -5,5 +5,5 @@ mod receipts;
 mod sessions;
 pub use accounts::{AccountSource, Rejected};
 pub use identity::Identity;
-pub use receipts::{DeliveryDb, Reservation};
+pub use receipts::{Binding, DeliveryDb, Reservation};
 pub use sessions::{Link, Session, Sessions};

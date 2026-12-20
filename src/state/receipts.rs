@@ -1,5 +1,5 @@
 //! Durable write-before-delivery, with an in-memory reservation until commit.
-use crate::config::Hash;
+use crate::config::{Hash, digest};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::{
     collections::HashSet,
@@ -14,6 +14,47 @@ use std::{
 use uuid::Uuid;
 const RECEIPTS: TableDefinition<&[u8], u64> = TableDefinition::new("released_v1");
 const RETENTION: u64 = 900;
+const BINDINGS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tool_binding_v2");
+
+/// The outbound logical operation is provider-independent; its subsequent
+/// results must return to the exact provider, model and account that issued it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Binding {
+    pub route: Hash,
+    pub owner: Hash,
+    pub group: Hash,
+}
+impl Binding {
+    pub fn group(keys: &[Hash]) -> Hash {
+        let mut ids = keys.to_vec();
+        ids.sort_unstable();
+        digest(&[b"tool-group-v2", ids.as_flattened()])
+    }
+    pub fn key(lane: &Hash, id: &str) -> Hash {
+        digest(&[b"tool-result-v2", lane, id.as_bytes()])
+    }
+    fn bytes(self, until: u64) -> [u8; 104] {
+        let mut out = [0; 104];
+        out[..8].copy_from_slice(&until.to_le_bytes());
+        out[8..40].copy_from_slice(&self.route);
+        out[40..72].copy_from_slice(&self.owner);
+        out[72..].copy_from_slice(&self.group);
+        out
+    }
+    fn read(v: &[u8]) -> Result<(u64, Self), &'static str> {
+        if v.len() != 104 {
+            return Err("receipt_read");
+        }
+        Ok((
+            u64::from_le_bytes(v[..8].try_into().unwrap()),
+            Self {
+                route: v[8..40].try_into().unwrap(),
+                owner: v[40..72].try_into().unwrap(),
+                group: v[72..].try_into().unwrap(),
+            },
+        ))
+    }
+}
 pub struct DeliveryDb {
     store: Database,
     pending: Mutex<HashSet<Hash>>,
@@ -33,6 +74,7 @@ impl Drop for Reservation {
         }
     }
 }
+#[cfg(test)]
 impl Reservation {
     pub async fn mark(self) -> Result<(), &'static str> {
         tokio::task::spawn_blocking(move || self.db.record(&self.key, DeliveryDb::now()))
@@ -59,6 +101,7 @@ impl DeliveryDb {
             }
             last
         };
+        txn.open_table(BINDINGS).map_err(|_| "receipt_init")?;
         txn.commit().map_err(|_| "receipt_init")?;
         Ok(Self {
             store: db,
@@ -95,9 +138,107 @@ impl DeliveryDb {
         }
         Ok(false)
     }
-    fn record(&self, k: &Hash, now: u64) -> Result<(), &'static str> {
-        let tx = self.store.begin_write().map_err(|_| "receipt_write")?;
+    // Check each batch even when the caller appended another user message.
+    // No plaintext names or arguments are persisted. One read snapshot per turn.
+    pub fn check_history(
+        &self,
+        lane: &Hash,
+        messages: &[serde_json::Value],
+        route: Hash,
+        pending: Option<Binding>,
+    ) -> Result<(Option<Hash>, bool), &'static str> {
+        let mut owner = None;
+        let mut final_bound = false;
+        let mut bindings = None;
+        let now = Self::now();
+        let mut pos = 0;
+        let mut last_group = None;
+        while pos < messages.len() {
+            if messages[pos]["role"] != "tool" {
+                pos += 1;
+                continue;
+            }
+            let mut keys = Vec::new();
+            while pos < messages.len() && messages[pos]["role"] == "tool" {
+                if keys.len() >= crate::protocol::MAX_CALLS {
+                    return Err("invalid_tool_call");
+                }
+                let id = messages[pos]["tool_call_id"]
+                    .as_str()
+                    .ok_or("invalid_tool_call")?;
+                keys.push(Binding::key(lane, id));
+                pos += 1;
+            }
+            let group = Binding::group(&keys);
+            last_group = Some(group);
+            final_bound = false;
+            if let Some(bound) = pending
+                && bound.group == group
+            {
+                if route != bound.route || owner.is_some_and(|o| o != bound.owner) {
+                    return Err("tool_route_conflict");
+                }
+                owner = Some(bound.owner);
+                final_bound = true;
+                continue;
+            }
+            if bindings.is_none() {
+                let tx = self.store.begin_read().map_err(|_| "receipt_read")?;
+                bindings = Some(tx.open_table(BINDINGS).map_err(|_| "receipt_read")?);
+            }
+            let table = bindings.as_ref().ok_or("receipt_read")?;
+            for k in keys {
+                if let Some(v) = table.get(&k[..]).map_err(|_| "receipt_read")? {
+                    let (until, stored) = Binding::read(v.value())?;
+                    if until <= now {
+                        continue;
+                    }
+                    if stored.group != group {
+                        return Err("invalid_tool_call");
+                    }
+                    if route != stored.route || owner.is_some_and(|o| o != stored.owner) {
+                        return Err("tool_route_conflict");
+                    }
+                    owner = Some(stored.owner);
+                    final_bound = true;
+                }
+            }
+        }
+        if messages.last().is_some_and(|m| m["role"] == "tool")
+            && pending.is_some_and(|b| Some(b.group) != last_group)
         {
+            return Err("invalid_tool_call");
+        }
+        Ok((owner, final_bound))
+    }
+    pub async fn release(
+        self: &Arc<Self>,
+        lease: Option<Reservation>,
+        binding: Option<(Binding, Vec<Hash>)>,
+    ) -> Result<(), &'static str> {
+        if lease.is_none() && binding.is_none() {
+            return Ok(());
+        }
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || {
+            db.write(lease.as_ref().map(|r| &r.key), binding, Self::now())
+        })
+        .await
+        .map_err(|_| "receipt_write")?
+    }
+    #[cfg(test)]
+    fn record(&self, k: &Hash, now: u64) -> Result<(), &'static str> {
+        self.write(Some(k), None, now)
+    }
+    fn write(
+        &self,
+        key: Option<&Hash>,
+        binding: Option<(Binding, Vec<Hash>)>,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        let tx = self.store.begin_write().map_err(|_| "receipt_write")?;
+        let sweep = now >= self.next_cleanup.load(Ordering::Relaxed);
+        if let Some(k) = key {
             let mut table = tx.open_table(RECEIPTS).map_err(|_| "receipt_write")?;
             if table
                 .get(&k[..])
@@ -108,20 +249,40 @@ impl DeliveryDb {
             }
             // redb serializes writers. Avoid a full table walk on every
             // delivery under load. Expired entries never count as a hit.
-            if now >= self.next_cleanup.load(Ordering::Relaxed)
-                && table.len().map_err(|_| "receipt_read")? >= 128
-            {
+            if sweep && table.len().map_err(|_| "receipt_read")? >= 128 {
                 table
                     .retain(|_, until| until > now)
                     .map_err(|_| "receipt_cleanup")?;
-                self.next_cleanup
-                    .store(now.saturating_add(60), Ordering::Relaxed);
             }
             table
                 .insert(&k[..], now + RETENTION)
                 .map_err(|_| "receipt_write")?;
         }
-        tx.commit().map_err(|_| "receipt_write")
+        if let Some((claim, keys)) = binding {
+            let mut table = tx.open_table(BINDINGS).map_err(|_| "receipt_write")?;
+            if sweep && table.len().map_err(|_| "receipt_read")? >= 128 {
+                table
+                    .retain(|_, v| Binding::read(v).is_ok_and(|(until, _)| until > now))
+                    .map_err(|_| "receipt_cleanup")?;
+            }
+            let value = claim.bytes(now + RETENTION);
+            for k in keys {
+                if let Some(v) = table.get(&k[..]).map_err(|_| "receipt_read")?
+                    && Binding::read(v.value())?.0 > now
+                {
+                    return Err("tool_already_released");
+                }
+                table
+                    .insert(&k[..], &value[..])
+                    .map_err(|_| "receipt_write")?;
+            }
+        }
+        tx.commit().map_err(|_| "receipt_write")?;
+        if sweep {
+            self.next_cleanup
+                .store(now.saturating_add(60), Ordering::Relaxed)
+        }
+        Ok(())
     }
     pub fn reserve(
         self: &Arc<Self>,

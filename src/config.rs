@@ -80,6 +80,19 @@ fn resolve(home: &Path, s: &str) -> PathBuf {
 }
 
 impl Config {
+    #[cfg(test)]
+    pub(crate) fn sample() -> Self {
+        Self {
+            port: 8318,
+            state: PathBuf::new(),
+            proxy: None,
+            keys: vec![digest(&[b"local"])],
+            #[cfg(feature = "mock")]
+            mock: "ws://127.0.0.1:1".into(),
+            #[cfg(not(feature = "mock"))]
+            auth_dir: PathBuf::new(),
+        }
+    }
     pub fn load() -> Result<Self, &'static str> {
         let port = env::var("WB_RS_PORT")
             .unwrap_or_else(|_| "8318".into())
@@ -125,9 +138,20 @@ impl Config {
                 return Err("mock endpoint refused in release build");
             }
             let file = setting("WB_RS_CONFIG", home.join(".cli-proxy-api/config.yaml"));
-            let raw = fs::read(file).map_err(|_| "cannot read local bridge config")?;
-            let parsed: Yaml =
-                serde_yaml_ng::from_slice(&raw).map_err(|_| "invalid local bridge config")?;
+            let parsed: Yaml = match fs::read(file) {
+                Ok(raw) => {
+                    serde_yaml_ng::from_slice(&raw).map_err(|_| "invalid local bridge config")?
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && env::var_os("WB_RS_CONFIG").is_none()
+                        && env::var_os("WB_RS_KEY").is_some()
+                        && env::var_os("WB_RS_PROVIDERS").is_some() =>
+                {
+                    Yaml::default()
+                }
+                Err(_) => return Err("cannot read local bridge config"),
+            };
             let keys = if let Ok(k) = env::var("WB_RS_KEY") {
                 vec![k]
             } else {
@@ -168,6 +192,10 @@ impl Config {
                 keys,
             })
         }
+    }
+    pub fn is_local_key(&self, key: &str) -> bool {
+        let hash = digest(&[key.as_bytes()]);
+        self.keys.iter().any(|k| bool::from(k[..].ct_eq(&hash)))
     }
     pub fn authorize(&self, h: &HeaderMap) -> Option<Hash> {
         let mut values = h.get_all("authorization").iter();

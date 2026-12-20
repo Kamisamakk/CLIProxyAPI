@@ -1,6 +1,7 @@
 //! Only numeric timings, route flags and counts leave the process.
-use super::{Attempt, Turn};
+use super::Turn;
 use crate::metrics;
+use crate::{core::Delta, providers::Exchange};
 use serde_json::{Value, json};
 use std::time::Instant;
 pub(super) struct Timing {
@@ -30,11 +31,12 @@ impl Timing {
         self.arrival = self.sent_at.elapsed().as_secs_f64() * 1000.0;
         self.first_frame.get_or_insert(self.arrival);
     }
-    pub(super) fn observe(&mut self, turn: &Turn, a: &Attempt, chunks: &[Value]) {
-        if a.events.created_seen {
+    pub(super) fn observe(&mut self, turn: &Turn, a: &Exchange, chunks: &[Delta]) {
+        let a = a.telemetry();
+        if a.created {
             self.created_ms.get_or_insert(self.arrival);
         }
-        if !a.events.timing.is_null() {
+        if !a.metrics.is_null() {
             self.timing_ms.get_or_insert(self.arrival);
         }
         if !chunks.is_empty() {
@@ -42,11 +44,9 @@ impl Timing {
                 .get_or_insert_with(|| turn.started.elapsed().as_millis());
         }
         if self.text_ms.is_none()
-            && chunks.iter().any(|c| {
-                c["choices"][0]["delta"]["content"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty())
-            })
+            && chunks
+                .iter()
+                .any(|c| matches!(c,Delta::Text(t) if !t.is_empty()))
         {
             self.text_ms = Some(self.arrival);
         }
@@ -55,12 +55,13 @@ impl Timing {
 impl Turn {
     pub(super) fn record(
         &self,
-        a: &Attempt,
+        a: &Exchange,
         t: &Timing,
         tools: usize,
         checked: u128,
         usage: &Value,
     ) {
+        let a = a.telemetry();
         let Timing {
             submitted,
             first,
@@ -74,9 +75,9 @@ impl Turn {
         eprintln!(
             "turn transport={} mode={} reused={} batch={} frame_bytes={} submitted_ms={} output_ms={} total_ms={} calls={} dial={} wait_ms={} release_us={} compact={} input_tokens={} cached_tokens={} output_tokens={} reasoning_tokens={}",
             a.kind,
-            a.plan.mode,
+            a.mode,
             a.reused,
-            a.plan.batch,
+            a.batch,
             a.bytes,
             submitted,
             first.unwrap_or(0),
@@ -85,7 +86,7 @@ impl Turn {
             a.dial,
             a.wait_ms,
             self.started.elapsed().as_micros() - checked,
-            a.plan.compact,
+            a.compact,
             usage["prompt_tokens"],
             usage["prompt_tokens_details"]["cached_tokens"],
             usage["completion_tokens"],
@@ -94,12 +95,13 @@ impl Turn {
         if let Some(caller) = self.tool_caller {
             self.app.stats.observe(
                 caller,
+                self.route.provider(),
                 metrics::Sample {
-                    delta: a.plan.mode == "tool_delta",
+                    delta: a.mode == "tool_delta",
                     queued_ms: self.queued_ms as u64,
                     submitted_ms: *submitted as u64,
                     total_ms: self.started.elapsed().as_millis() as u64,
-                    server_ms: a.events.timing["server_timing_total_ms"]
+                    server_ms: a.metrics["server_timing_total_ms"]
                         .as_f64()
                         .map(|n| n.round() as u64),
                 },
@@ -108,7 +110,7 @@ impl Turn {
         if a.kind == "ws" {
             eprintln!(
                 "timing {}",
-                json!({"mode":a.plan.mode,"queued_ms":self.queued_ms,"first_frame_ms":first_frame,"created_ms":created_ms,"text_ms":text_ms,"timing_ms":timing_ms,"terminal_ms":arrival,"metrics":a.events.timing,"timing_frames":a.events.timing_frames,"state_seen":a.events.turn_state.is_some(),"state_sent":a.events.sent_state})
+                json!({"mode":a.mode,"queued_ms":self.queued_ms,"first_frame_ms":first_frame,"created_ms":created_ms,"text_ms":text_ms,"timing_ms":timing_ms,"terminal_ms":arrival,"metrics":a.metrics,"timing_frames":a.timing_frames,"state_seen":a.state_seen,"state_sent":a.state_sent})
             );
         }
     }

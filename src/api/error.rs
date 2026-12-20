@@ -12,9 +12,11 @@ pub(super) fn error_body(code: &str) -> Value {
 pub(super) fn failure(code: Failure) -> Response {
     let status = match code {
         "unauthorized" => 401,
+        "draining" => 503,
         "upload_timeout" => 408,
-        "invalid_upload" => 400,
-        "tool_already_released"
+        "invalid_upload" | "tool_identity_required" => 400,
+        "tool_route_conflict"
+        | "tool_already_released"
         | "request_in_flight"
         | "websocket_write_uncertain"
         | "http_write_uncertain"
@@ -24,9 +26,13 @@ pub(super) fn failure(code: Failure) -> Response {
         | "invalid_response_order"
         | "conflicting_response_identity" => 409,
         "invalid_json" | "unknown_model" | "invalid_identifier" | "default_tier_only" => 400,
-        "invalid_chat_request" | "invalid_tool_batch" | "invalid_tool_call" => 422,
+        "unsupported_chat_parameter"
+        | "unsupported_model_capability"
+        | "invalid_chat_request"
+        | "invalid_tool_batch"
+        | "invalid_tool_call" => 422,
         "request_too_large" => 413,
-        "busy" => 429,
+        "busy" | "upstream_rate_limit" => 429,
         "receipt_read" | "receipt_write" | "receipt_cleanup" | "no_access" | "session_registry" => {
             503
         }

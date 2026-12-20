@@ -17,6 +17,7 @@ pub struct Link {
 }
 #[derive(Default)]
 pub struct Session {
+    pub pending: Option<super::Binding>,
     pub link: Option<Link>,
     pub idle_from: Option<Instant>,
 }

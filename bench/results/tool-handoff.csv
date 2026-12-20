@@ -1,0 +1,7 @@
+group,client,after_tools_ms,server_timing_total_ms,outside_server_ms,final_reasoning_tokens,connection_reused,previous_response,queued_ms,submitted_ms,dial_wait_ms,terminal_release_us,frame_bytes
+1,Rust 2.0.0,1933.37,1353.783,579.587,0,True,True,0,0,0,9,892
+1,Codex CLI 0.177.4,1692.81,1338.159,354.651,0,True,True,,,,,
+2,Rust 2.0.0,3841.32,3490.297,351.023,10,True,True,0,0,0,9,892
+2,Codex CLI 0.177.4,2084.8,1572.46,512.34,10,True,True,,,,,
+3,Rust 2.0.0,4795.87,4376.385,419.485,11,True,True,0,0,0,8,892
+3,Codex CLI 0.177.4,1821.35,1445.723,375.627,0,True,True,,,,,

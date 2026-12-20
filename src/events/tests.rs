@@ -1,4 +1,4 @@
-use super::{BATCH, Events, ID, INVALID, ORDER, Step, TOOL, WRAPPER, parse};
+use super::{BATCH, Events, ID, INVALID, ORDER, TOOL, WRAPPER, parse};
 use crate::protocol::{BATCH_LIMIT, MAX_ARGUMENT_BYTES, MAX_CALL_ID_BYTES};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -12,10 +12,25 @@ fn stream(batch: bool) -> Events {
     )
 }
 
-fn consume(events: &mut Events, event: Value) -> Step {
-    events
+// Exercise the real downstream projection as well as upstream decoding.
+#[derive(Debug)]
+struct Projected {
+    chunks: Vec<Value>,
+    done: Option<super::Completed>,
+}
+fn consume(events: &mut Events, event: Value) -> Projected {
+    let step = events
         .push(&event.to_string())
-        .expect("valid response event")
+        .expect("valid response event");
+    let presenter = crate::api::render::Presenter::new("test-model");
+    let mut chunks: Vec<_> = step.chunks.iter().map(|v| presenter.delta(v)).collect();
+    if let Some(end) = step.done.as_ref() {
+        chunks.push(presenter.final_chunk(&end.assistant, end.usage.as_ref()));
+    }
+    Projected {
+        chunks,
+        done: step.done,
+    }
 }
 fn end(output: Value) -> Value {
     json!({"type":"response.completed","response":{"id":"resp_a","status":"completed","service_tier":"default","output":output,

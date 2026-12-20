@@ -1,12 +1,15 @@
 //! Single-process WorkBuddy bridge.
 mod api;
 mod app;
+mod catalog;
 mod config;
+mod core;
 mod engine;
 mod events;
 mod history;
 mod metrics;
 mod protocol;
+mod providers;
 mod state;
 mod transport;
 

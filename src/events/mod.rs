@@ -9,10 +9,8 @@ mod metadata;
 mod tests;
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use uuid::Uuid;
 
 use self::items::Item;
 pub(crate) use self::json::parse;
@@ -28,7 +26,7 @@ const COMPACT: &str = "wb_calls";
 
 #[derive(Debug, Default)]
 pub struct Step {
-    pub chunks: Vec<Value>,
+    pub chunks: Vec<crate::core::Delta>,
     pub done: Option<Completed>,
 }
 
@@ -37,6 +35,7 @@ pub struct Completed {
     pub response_id: String,
     pub assistant: Value,
     pub outer_id: Option<String>,
+    pub usage: Option<Value>,
 }
 
 pub struct Events {
@@ -45,7 +44,6 @@ pub struct Events {
     pub timing_frames: usize,
     pub turn_state: Option<String>,
     pub sent_state: bool,
-    model: String,
     batch: bool,
     compact: bool,
     allowed: HashSet<String>,
@@ -54,15 +52,12 @@ pub struct Events {
     previous: Option<String>,
     expected_parent: Option<String>,
     response_id: String,
-    chat_id: String,
-    created: u64,
     seq: Option<u64>,
     started: bool,
     generated: bool,
     ended: bool,
     items: Vec<Item>,
     text: String,
-    tier: String,
 }
 
 fn string<'a>(v: &'a Value, k: &str) -> Checked<&'a str> {
@@ -117,32 +112,30 @@ impl Events {
         self
     }
 
-    pub fn new(model: &str, batch: bool, allowed: HashSet<String>, previous: Option<&str>) -> Self {
+    pub fn new(
+        _model: &str,
+        batch: bool,
+        allowed: HashSet<String>,
+        previous: Option<&str>,
+    ) -> Self {
         Self {
             timing: Value::Null,
             created_seen: false,
             timing_frames: 0,
             turn_state: None,
             sent_state: false,
-            model: model.into(),
             batch,
             compact: false,
             allowed,
             previous: previous.map(str::to_owned),
             expected_parent: None,
             response_id: String::new(),
-            chat_id: format!("chatcmpl-{}", Uuid::new_v4().simple()),
-            created: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
             seq: None,
             started: false,
             generated: false,
             ended: false,
             items: Vec::new(),
             text: String::new(),
-            tier: "auto".into(),
         }
     }
 
@@ -223,11 +216,10 @@ impl Events {
             return Err(ID);
         }
         bind(&mut self.response_id, rid)?;
-        if let Some(t) = resp["service_tier"].as_str() {
-            if !matches!(t, "default" | "auto") {
-                return Err("unexpected_service_tier");
-            }
-            self.tier = t.to_owned();
+        if let Some(t) = resp["service_tier"].as_str()
+            && !matches!(t, "default" | "auto")
+        {
+            return Err("unexpected_service_tier");
         }
         match kind {
             "error" | "response.failed" | "response.cancelled" | "response.canceled" => {

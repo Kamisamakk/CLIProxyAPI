@@ -1,0 +1,18 @@
+# Copy to a private location and point WB_RS_PROVIDERS at the copy.
+# Set EDGE_API_KEY in the server's environment. Never store it here.
+codex: true
+providers:
+  - id: edge
+    base_url: https://api.example.com/v1
+    api_key_env: EDGE_API_KEY
+    concurrency: 8
+    use_proxy: false
+    models:
+      - id: chat
+        model: demo-model
+        response_models: [demo-snapshot]
+        stream: true
+        tools: true
+        parallel: true
+        images: false
+        reasoning: false
