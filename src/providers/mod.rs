@@ -83,6 +83,15 @@ impl Exchange {
     pub fn can_rebuild(&self) -> bool {
         matches!(self,Self::Codex(a) if a.previous.is_some() && !a.events.generated)
     }
+    pub fn wire_measurement(&self) -> Option<(u64, u128, Option<u128>, bool)> {
+        if let Self::Codex(c) = self
+            && let crate::transport::Upstream::Ws(s) = &c.upstream
+        {
+            Some(s.transfer())
+        } else {
+            None
+        }
+    }
     pub fn telemetry(&self) -> Telemetry<'_> {
         match self {
             Self::Codex(a) => Telemetry {

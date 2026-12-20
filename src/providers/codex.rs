@@ -205,7 +205,7 @@ impl Runtime {
                         Upstream::encode(wire, true)
                     })
                     .await?;
-                let (upstream, len) = Upstream::send(socket, frame).await?;
+                let (upstream, len) = Upstream::send(socket, frame, &turn.app.work).await?;
                 // Only new connections consume standby capacity. A long
                 // tool chain must not dial another TLS session every 55s.
                 if !reused {

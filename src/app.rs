@@ -88,6 +88,11 @@ pub async fn start() -> Result<(), &'static str> {
         env!("CARGO_PKG_VERSION"),
         addr.1
     );
+    use axum::serve::ListenerExt;
+    let listener = listener.tap_io(|tcp| {
+        // Small SSE deltas should not wait for a previous local ACK.
+        let _ = tcp.set_nodelay(true);
+    });
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

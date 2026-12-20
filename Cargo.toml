@@ -1,8 +1,8 @@
 [package]
 name = "workbuddy-rs"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "MIT"
 publish = false
 
@@ -13,6 +13,7 @@ mock = []
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 async-stream = "0.3"
 bytes = "1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-util = { version = "0.3", features = ["sink"] }
 http = "1"
 httpdate = "1"
@@ -24,7 +25,9 @@ serde_yaml_ng = "0.10"
 sha2 = "0.10"
 subtle = "2.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal", "fs"] }
-tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
+tokio-native-tls = "0.3"
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e", features = ["native-tls"] }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c", features = ["deflate"] }
 uuid = { version = "1", features = ["v4"] }
 redb = "3"
 

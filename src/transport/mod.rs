@@ -1,13 +1,14 @@
 //! Fixed-destination Codex transport. Only setup errors can fall back to HTTP.
 mod dial;
 mod idle;
+mod slow;
 mod upstream;
+mod wire;
 
 #[cfg(test)]
 mod tests;
 
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 pub use dial::http_client;
@@ -17,7 +18,9 @@ pub use upstream::Upstream;
 // Routing state has exactly the lifetime of one verified tool chain.
 // A used socket never returns to Standby, even if no content was received.
 pub struct Socket {
-    inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    inner: WebSocketStream<MaybeTlsStream<wire::Wire>>,
+    transfer: wire::Transfer,
+    compressed: bool,
     pub turn_state: Option<String>,
 }
 

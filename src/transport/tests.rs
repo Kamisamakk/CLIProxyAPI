@@ -181,9 +181,15 @@ async fn websocket_forwards_text_skips_control_and_rejects_binary() {
     let (stream, peer) = tcp_pair().await;
     let mut wire = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
     let mut upstream = Upstream::Ws(Box::new(super::Socket {
-        inner: WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(stream), Role::Client, None)
-            .await,
+        inner: WebSocketStream::from_raw_socket(
+            MaybeTlsStream::Plain(super::wire::Wire::new(stream)),
+            Role::Client,
+            None,
+        )
+        .await,
         turn_state: None,
+        transfer: Default::default(),
+        compressed: false,
     }));
     wire.send(Message::Ping(Bytes::new())).await.unwrap();
     wire.send(Message::Text("content".into())).await.unwrap();
@@ -210,4 +216,60 @@ fn encoding_does_not_carry_a_socket_parent_to_http() {
         super::Upstream::encode(req, false).unwrap(),
         r#"{"input":[]}"#
     );
+}
+
+#[test]
+fn compression_is_optional_and_keeps_frame_and_message_bounds() {
+    let plain = super::dial::websocket_config(false);
+    assert!(plain.extensions.permessage_deflate.is_none());
+    let compressed = super::dial::websocket_config(true);
+    assert_eq!(compressed.max_frame_size, Some(super::LIMIT));
+    assert_eq!(compressed.max_message_size, Some(super::LIMIT));
+    let codec = compressed.extensions.permessage_deflate.unwrap();
+    assert!(codec.client_no_context_takeover && codec.server_no_context_takeover);
+}
+
+#[tokio::test]
+async fn socket_counters_reset_across_owned_turns() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream,
+        tungstenite::{Message, protocol::Role},
+    };
+    let (stream, peer) = tcp_pair().await;
+    let mut server = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+    let mut socket = super::Socket {
+        inner: WebSocketStream::from_raw_socket(
+            MaybeTlsStream::Plain(super::wire::Wire::new(stream)),
+            Role::Client,
+            None,
+        )
+        .await,
+        compressed: false,
+        transfer: Default::default(),
+        turn_state: None,
+    };
+    for text in ["abc", "0123456789"] {
+        let work = crate::engine::WorkBudget::new();
+        let (mut upstream, n) = Upstream::send(socket, text.to_owned(), &work)
+            .await
+            .unwrap();
+        assert_eq!(n, text.len());
+        let Upstream::Ws(ref sent) = upstream else {
+            unreachable!()
+        };
+        assert_eq!(sent.transfer().0, (n + 6) as u64);
+        assert_eq!(sent.transfer().2, None);
+        assert_eq!(
+            server.next().await.unwrap().unwrap().into_text().unwrap(),
+            text
+        );
+        server.send(Message::Text("reply".into())).await.unwrap();
+        assert_eq!(upstream.next_frame().await.unwrap(), "reply");
+        let Upstream::Ws(next) = upstream else {
+            unreachable!()
+        };
+        assert!(next.transfer().2.is_some());
+        socket = *next;
+    }
 }

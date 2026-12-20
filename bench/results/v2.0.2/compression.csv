@@ -1,0 +1,5 @@
+scenario,setting,requests,cpu_cycles,first_ms,send_us,wire_bytes
+history_1mib,off,72,11511283,3.245,41.0,892.0
+history_1mib,on,72,12015751,3.327,65.0,640.0
+tool_history,off,72,13505523,4.172,107.5,104133.0
+tool_history,on,72,14342088,4.42,171.5,5735.0

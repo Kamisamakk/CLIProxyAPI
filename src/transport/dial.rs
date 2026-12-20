@@ -121,7 +121,68 @@ pub(super) fn upgrade_error(err: tungstenite::Error) -> Setup {
     }
 }
 
+pub(super) fn websocket_config(deflate: bool) -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default()
+        .max_message_size(Some(LIMIT))
+        .max_frame_size(Some(LIMIT))
+        .read_buffer_size(32768)
+        .write_buffer_size(16384);
+    if deflate {
+        let mut codec = tungstenite::extensions::compression::deflate::DeflateConfig::default();
+        codec.compression = flate2::Compression::fast();
+        codec.client_no_context_takeover = true;
+        codec.server_no_context_takeover = true;
+        cfg.extensions.permessage_deflate = Some(codec);
+    }
+    cfg
+}
+
+struct Tunnel {
+    stream: tokio_tungstenite::MaybeTlsStream<super::wire::Wire>,
+    tcp_us: u128,
+    tunnel_us: u128,
+    tls_us: u128,
+}
+
+async fn open_tunnel(config: &Config, target: &str, secure: bool) -> Result<Tunnel, Setup> {
+    let start = Instant::now();
+    let addr = config.proxy.as_deref().unwrap_or(target);
+    let mut stream = TcpStream::connect(addr).await.map_err(|_| Setup::Http)?;
+    let tcp_us = start.elapsed().as_micros();
+    let _ = stream.set_nodelay(true);
+    if config.proxy.is_some() {
+        stream
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .map_err(|_| Setup::Http)?;
+        read_connect_response(&mut stream).await?;
+    }
+    let tunnel_us = start.elapsed().as_micros();
+    let stream = super::wire::Wire::new(stream);
+    static TLS: OnceLock<Option<native_tls::TlsConnector>> = OnceLock::new();
+    let stream = if secure {
+        let connector = TLS
+            .get_or_init(|| native_tls::TlsConnector::new().ok())
+            .as_ref()
+            .ok_or(Setup::Unavailable)?;
+        let secure = tokio_native_tls::TlsConnector::from(connector.clone())
+            .connect("chatgpt.com", stream)
+            .await
+            .map_err(|_| Setup::Unavailable)?;
+        tokio_tungstenite::MaybeTlsStream::NativeTls(secure)
+    } else {
+        tokio_tungstenite::MaybeTlsStream::Plain(stream)
+    };
+    Ok(Tunnel {
+        stream,
+        tcp_us,
+        tunnel_us,
+        tls_us: start.elapsed().as_micros() - tunnel_us,
+    })
+}
+
 async fn dial(
+    demand: super::slow::Demand,
     config: &Config,
     account: &Account,
     cache: Option<&str>,
@@ -140,17 +201,19 @@ async fn dial(
     );
     #[cfg(not(feature = "mock"))]
     let (url, target) = (WSS, DEST.to_owned());
-    let addr = config.proxy.as_deref().unwrap_or(&target);
-    let mut stream = TcpStream::connect(addr).await.map_err(|_| Setup::Http)?;
-    let _ = stream.set_nodelay(true);
-    if config.proxy.is_some() {
-        stream
-            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
-            .await
-            .map_err(|_| Setup::Http)?;
-        read_connect_response(&mut stream).await?;
-    }
-    let tunnel_ms = start.elapsed().as_millis();
+    let start_tunnel = || open_tunnel(config, &target, url.starts_with("wss:"));
+    static BACKUP: super::slow::Gate = super::slow::Gate::new();
+    let (tunnel, path) = if config.proxy.is_some() && url.starts_with("wss:") {
+        super::slow::open(start_tunnel, demand, Duration::from_millis(1500), &BACKUP).await?
+    } else {
+        (start_tunnel().await?, "single")
+    };
+    let Tunnel {
+        stream,
+        tcp_us,
+        tunnel_us,
+        tls_us,
+    } = tunnel;
     let mut req = url.into_client_request().map_err(|_| Setup::Unavailable)?;
     req.headers_mut().extend(headers(account, cache)?);
     req.headers_mut()
@@ -163,30 +226,23 @@ async fn dial(
         "openai-beta",
         HeaderValue::from_static("responses_websockets=2026-02-06"),
     );
-    let cfg = WebSocketConfig::default()
-        .max_message_size(Some(LIMIT))
-        .max_frame_size(Some(LIMIT))
-        .read_buffer_size(32768)
-        .write_buffer_size(16384);
-    static TLS: OnceLock<Option<native_tls::TlsConnector>> = OnceLock::new();
-    let tls = if url.starts_with("wss:") {
-        let connector = TLS
-            .get_or_init(|| native_tls::TlsConnector::new().ok())
-            .as_ref()
-            .ok_or(Setup::Unavailable)?;
-        Some(tokio_tungstenite::Connector::NativeTls(connector.clone()))
-    } else {
-        None
-    };
-    let (ws, response) =
-        tokio_tungstenite::client_async_tls_with_config(req, stream, Some(cfg), tls)
-            .await
-            .map_err(upgrade_error)?;
+    let cfg = websocket_config(config.deflate);
+    let upgraded = Instant::now();
+    let (ws, response) = tokio_tungstenite::client_async_with_config(req, stream, Some(cfg))
+        .await
+        .map_err(upgrade_error)?;
+    let upgrade_us = upgraded.elapsed().as_micros();
+    let compressed = response.headers().contains_key("sec-websocket-extensions");
     eprintln!(
-        "dial standby={} tunnel_ms={} handshake_ms={}",
+        "dial standby={} tunnel_ms={} handshake_ms={} tcp_us={} connect_us={} tls_us={} upgrade_us={} deflate={} path={path}",
         cache.is_none(),
-        tunnel_ms,
-        start.elapsed().as_millis()
+        tunnel_us / 1000,
+        start.elapsed().as_millis(),
+        tcp_us,
+        tunnel_us - tcp_us,
+        tls_us,
+        upgrade_us,
+        compressed
     );
     let turn_state = response
         .headers()
@@ -195,6 +251,8 @@ async fn dial(
         .and_then(checked_state);
     Ok(Socket {
         inner: ws,
+        transfer: Default::default(),
+        compressed,
         turn_state,
     })
 }
@@ -204,8 +262,9 @@ pub(super) async fn connect(
     a: &Account,
     key: Option<&str>,
     model: &str,
+    demand: super::slow::Demand,
 ) -> Result<Socket, Setup> {
-    tokio::time::timeout(SETUP_BUDGET, dial(config, a, key, model))
+    tokio::time::timeout(SETUP_BUDGET, dial(demand, config, a, key, model))
         .await
         .unwrap_or(Err(Setup::Http))
 }

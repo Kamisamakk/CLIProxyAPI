@@ -12,6 +12,7 @@ use tokio_tungstenite::tungstenite::Message;
 // before any create. No session header, prompt, tool, or previous ID is
 // available to the dialer. Only the owning Session can reuse a used socket.
 struct Pending {
+    demand: Option<tokio::sync::oneshot::Sender<()>>,
     scope: crate::config::Hash,
     model: String,
     born: Instant,
@@ -69,13 +70,17 @@ impl Standby {
         let model = model.to_owned();
         let born = Instant::now();
         idle.last = Some(born);
+        let (demand, interest) = tokio::sync::oneshot::channel();
         idle.slot = Some(Pending {
+            demand: Some(demand),
             scope: a.scope,
             born,
             model: model.clone(),
-            task: tokio::spawn(
-                async move { connect(&cfg, &a, None, &model).await.map(Parked::new) },
-            ),
+            task: tokio::spawn(async move {
+                connect(&cfg, &a, None, &model, Some(interest))
+                    .await
+                    .map(Parked::new)
+            }),
         });
     }
     pub async fn checkout(
@@ -113,6 +118,9 @@ impl Standby {
             } else {
                 "joining"
             };
+            if let Some(signal) = p.demand.take() {
+                let _ = signal.send(());
+            }
             match (&mut p.task).await {
                 Ok(Ok(parked)) => {
                     if let Some(ws) = parked.resume().await {
@@ -126,7 +134,7 @@ impl Standby {
                 _ => {}
             }
         }
-        connect(cfg, account, Some(cache), model)
+        connect(cfg, account, Some(cache), model, None)
             .await
             .map(|s| (s, "cold"))
     }
@@ -207,6 +215,7 @@ mod tests {
         let task = tokio::spawn(std::future::pending());
         let abort = task.abort_handle();
         pool.idle.lock().unwrap().slot = Some(Pending {
+            demand: None,
             scope: [1; 32],
             model: crate::config::MODELS[0].into(),
             born: Instant::now() - FRESH,

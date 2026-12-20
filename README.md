@@ -1,33 +1,30 @@
 # WorkBuddy Rust Bridge
 
-**2.0.1** · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](BENCHMARKS_CN.md)
+**2.0.2** · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](NETWORK_CN.md)
 
 One Rust process exposes Chat Completions on `127.0.0.1:8318`. The default Codex adapter keeps session-owned WebSockets and verified incremental context. Optional OpenAI-compatible endpoints use explicit model names and independent HTTP pools. WorkBuddy authorizes and executes tools.
 
-2.0.1 reduces duplicate work, response copies and idle handshakes. In four new pairs, follow-up text arrived in 2.79 s on Rust and 2.13 s on Go. Rust and the local test client accounted for about 1.14 ms outside the upstream wait. The three-client table below covers 2.0.0.
+## Go vs. Rust vs. native Codex · 2.0.2
 
-## Go vs. Rust vs. native Codex · 2.0.0
+Four matched pairs per client on Windows x64, using the same account, GPT-6.3 Astra, max reasoning, default tier and local proxy. Latencies are medians. The first return measures the first downstream bytes on the model tunnel. Native thread setup is timed separately.
 
-Three matched groups on Windows x64, using the same account, GPT-6.3 Astra, max reasoning and the default tier. Latencies are medians.
-
-| Metric | Go wb8 | Rust 2.0.0 | Native Codex CLI 0.177.4 |
+| Metric | Go wb8 | Rust 2.0.2 | Native Codex 0.177.4 |
 |---|---:|---:|---:|
-| First text in a new conversation | 3.51 s | **2.30 s** | 2.97 s |
-| First text on follow-up | **2.25 s** | 2.55 s | 3.93 s |
-| First complete tool call | 3.57 s | **2.74 s** | 3.06 s |
-| Last tool call to completion | 3.06 s | 3.84 s | **1.82 s** |
-| Full two-tool task | 6.63 s | 6.59 s | **5.15 s** |
-| Peak sampled working set | 78.18 MiB | **16.14 MiB** | 166.47 MiB |
-| CPU time across 9 tasks | 78.1 ms | **46.9 ms** | 281.3 ms |
-| Correct tasks | 9/9 | 9/9 | 9/9 |
+| First text, new session | 5.733 s | 4.787 s | **2.288 s** |
+| First return through proxy, follow-up | 496 ms | **349 ms** | 374 ms |
+| First text, follow-up | **2.186 s** | 2.209 s | 2.272 s |
+| Reported server total, follow-up | 1.917 s | **1.890 s** | 1.903 s |
+| Peak sampled working set | 53.37 MiB | **14.94 MiB** | 129.75 MiB |
+| CPU time across 8 requests | 109.4 ms | **62.5 ms** | 328.1 ms |
+| Correct tasks | 8/8 | 8/8 | 8/8 |
 
-Rust reached first text 34% sooner and the first tool call 23% sooner than Go. Full task medians were 40 ms apart. Go was faster on follow-ups and after tool calls. Across three tool tasks Rust took 4.97 s longer than native Codex after the last call. The difference in reported server time was 4.86 s. Native Codex adds its own tools and environment. Three samples per scenario cannot establish a general ranking.
+Rust follow-up latency was 23 ms above Go. Native Codex delivered the first text in a fresh session about 2.50 s sooner than Rust. Compression reduced transmitted bytes at a CPU cost. Native Codex adds its own tools and environment. Four groups cannot establish a general ranking.
 
-[Chart and method](BENCHMARKS_CN.md) · [27 measurements](bench/results/go-rust-codex.csv) · [Tool handoff timing](bench/results/tool-handoff.csv)
+[Proxy and first-frame timing](NETWORK_CN.md) · [Run data](bench/results/v2.0.2/proxy.csv) · [Earlier tool comparison](BENCHMARKS_CN.md)
 
 ## Build and run
 
-Use Rust stable and a platform linker. The default route reads local client keys and an authorized Codex login from a CLIProxyAPI-compatible setup. Renew the login manually. Set `WB_RS_PROVIDERS` to your own copy of the [example](examples/providers.example.yaml) to enable other models. Set `codex: false` for a Chat-only installation.
+Use Rust 1.95+ and a platform linker. The default route reads local client keys and an authorized Codex login from a CLIProxyAPI-compatible setup. Renew the login manually. Set `WB_RS_PROVIDERS` to your own copy of the [example](examples/providers.example.yaml) to enable other models. Set `codex: false` for a Chat-only installation.
 
 ```powershell
 cargo test --release --locked

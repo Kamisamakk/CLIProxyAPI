@@ -2,7 +2,7 @@
 use super::{LIMIT, Socket, dial::headers};
 use crate::config::Account;
 use bytes::{Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::Value;
 use std::{pin::Pin, time::Duration};
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
@@ -35,13 +35,29 @@ impl Upstream {
         Ok(b)
     }
 
-    pub async fn send(mut socket: Socket, b: String) -> Result<(Self, usize), &'static str> {
+    pub async fn send(
+        mut socket: Socket,
+        b: String,
+        work: &crate::engine::WorkBudget,
+    ) -> Result<(Self, usize), &'static str> {
         let size = b.len();
         let deadline = Duration::from_secs(15.max(size.div_ceil(128 << 10) as u64));
-        tokio::time::timeout(deadline, socket.inner.send(Message::Text(b.into())))
+        let before = socket.begin_write();
+        // Sink::start_send performs compression synchronously. Limit CPU jobs
+        // for large frames, never hold a permit while awaiting socket readiness.
+        let write = async {
+            std::future::poll_fn(|cx| Pin::new(&mut socket.inner).poll_ready(cx)).await?;
+            work.run(socket.compressed && size >= 256 << 10, || {
+                Pin::new(&mut socket.inner).start_send(Message::Text(b.into()))
+            })
+            .await?;
+            socket.inner.flush().await
+        };
+        tokio::time::timeout(deadline, write)
             .await
             .map_err(|_| "websocket_write_uncertain")?
             .map_err(|_| "websocket_write_uncertain")?;
+        socket.end_write(before);
         Ok((Self::Ws(Box::new(socket)), size))
     }
 

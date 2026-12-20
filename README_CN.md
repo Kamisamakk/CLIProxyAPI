@@ -1,29 +1,26 @@
 # WorkBuddy Rust Bridge
 
-**2.0.1** · [续轮首字分段报告](FOLLOWUP_CN.md) · [Windows x64 下载](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [架构图](ARCHITECTURE_CN.md) · [三端报告](BENCHMARKS_CN.md) · [English](README.md)
+**2.0.2** · [续轮首字分段报告](FOLLOWUP_CN.md) · [Windows x64 下载](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [架构图](ARCHITECTURE_CN.md) · [三端报告](NETWORK_CN.md) · [English](README.md)
 
 一个 Rust 进程在 `127.0.0.1:8318` 为 WorkBuddy 提供 Chat Completions 接口。默认直连 Codex，保留 WebSocket 长连接、上下文增量和工具续接。可按模型名显式接入其他 OpenAI 兼容服务。WorkBuddy 负责工具授权和执行。
 
-2.0.1 减少重复解析、响应复制和闲置握手。四组同账号实测中，Rust 续轮首字中位数 2.79 秒，Go 2.13 秒。Rust 本地及测量客户端合计约 1.14 毫秒。主要等待发生在上游写完到正文到达之间。下表保留 2.0.0 的三端对照。
+## Go、Rust 和原生 Codex · 2.0.2
 
-## Go、Rust 和原生 Codex · 2.0.0
+同一有效账号、GPT-6.3 Astra、max 推理、默认档位，四组配对任务通过同一个本机代理。时间为中位数，原生线程准备时间另列。首批回包表示同一隧道内首次收到下行数据。
 
-Windows x64，同账号、GPT-6.3 Astra、max 推理、默认额度。每端 3 组相同合成任务，耗时取中位数。
-
-| 指标 | Go wb8 | Rust 2.0.0 | 原生 Codex CLI 0.177.4 |
+| 指标 | Go wb8 | Rust 2.0.2 | 原生 Codex 0.177.4 |
 |---|---:|---:|---:|
-| 首轮正文首字 | 3.51 s | **2.30 s** | 2.97 s |
-| 同会话续轮首字 | **2.25 s** | 2.55 s | 3.93 s |
-| 首份完整工具参数 | 3.57 s | **2.74 s** | 3.06 s |
-| 末个工具调用到回答完成 | 3.06 s | 3.84 s | **1.82 s** |
-| 双工具任务全程 | 6.63 s | 6.59 s | **5.15 s** |
-| 采样工作集峰值 | 78.18 MiB | **16.14 MiB** | 166.47 MiB |
-| 9 个任务累计 CPU 时间 | 78.1 ms | **46.9 ms** | 281.3 ms |
-| 正确任务 | 9/9 | 9/9 | 9/9 |
+| 首轮首字 | 5.733 s | 4.787 s | **2.288 s** |
+| 续轮提交后首批回包 | 496 ms | **349 ms** | 374 ms |
+| 续轮首字 | **2.186 s** | 2.209 s | 2.272 s |
+| 续轮服务端整轮 | 1.917 s | **1.890 s** | 1.903 s |
+| 采样工作集峰值 | 53.37 MiB | **14.94 MiB** | 129.75 MiB |
+| 8 次请求累计 CPU | 109.4 ms | **62.5 ms** | 328.1 ms |
+| 正确请求 | 8/8 | 8/8 | 8/8 |
 
-Rust 的首字和首工具分别比 Go 快 34% 和 23%。双工具全程只相差 40 毫秒。续轮和工具后段仍慢于 Go。与原生相比，三组工具后段合计多用 4.97 秒，其中上游报告的总时长相差 4.86 秒。原生另带运行环境和工具定义，三组样本不足以预测长期表现。
+Rust 续轮首字与 Go 相差 23 毫秒。首轮仍比原生慢约 2.50 秒。压缩减少上传字节，也会增加 CPU 消耗。逻辑输入相同，原生另带工具与环境信息。四组样本不能预测长期表现。
 
-[报告与图表](BENCHMARKS_CN.md) · [27 条测量](bench/results/go-rust-codex.csv) · [工具回传计时](bench/results/tool-handoff.csv)
+[代理、TLS 与首帧分解](NETWORK_CN.md) · [逐次记录](bench/results/v2.0.2/proxy.csv) · [历史双工具对照](BENCHMARKS_CN.md)
 
 ## 使用
 

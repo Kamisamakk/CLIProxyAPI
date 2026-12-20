@@ -1,6 +1,6 @@
-# WorkBuddy Rust Bridge 2.0.1 单进程架构
+# WorkBuddy Rust Bridge 2.0.2 单进程架构
 
-[使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [三端实测](BENCHMARKS_CN.md)
+[使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [三端实测](NETWORK_CN.md)
 
 一个 Rust 进程管理监听器、模型目录、连接池、会话和交付收据。新增供应商可以复用入口协议、会话顺序与工具交付规则。Codex 专有状态留在 Codex 适配器内。
 
@@ -33,6 +33,12 @@ flowchart TD
 | [core](src/core.rs) | 两种上游共同使用的增量、终态、解码错误和工具策略类型 |
 | [state](src/state/) | 隔离会话、合并并发授权读取、保存已交付摘要与工具归属 |
 | [metrics](src/metrics.rs) · [activity](src/engine/activity.rs) | 按调用方统计工具回传和活动，提供排空判断 |
+
+## 出站连接与传输
+
+- [拨号](src/transport/dial.rs)分开测量 TCP、代理隧道、TLS 和 WebSocket 升级。[慢连接处理](src/transport/slow.rs)只对已有人等待的代理连接，在建立 TLS 超过阈值时允许一个备用隧道。等待中的预连接在被领取后才有资格触发该动作。竞争结束后才写入授权头，只有一个连接可用于发送请求。
+- [底层计数器](src/transport/wire.rs)不保留流量内容，按次记录发送字节、耗时和底层首个读取时刻。连接再次被同一会话领取时重置每次提交的观测值。传输统计不作为事件校验或重试依据。
+- [上游发送](src/transport/upstream.rs)只对协商成功的 WS 使用压缩。大帧压缩使用受限的计算资源。写入状态不明时终止请求，保留 64 MiB 帧和消息上限。
 
 ## 续轮计时
 

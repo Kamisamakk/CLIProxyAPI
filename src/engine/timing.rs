@@ -105,6 +105,7 @@ impl Turn {
         checked: u128,
         usage: &Value,
     ) {
+        let transfer = a.wire_measurement();
         let a = a.telemetry();
         let Timing {
             submitted,
@@ -168,10 +169,11 @@ impl Turn {
                 },
             );
         }
-        if a.kind == "ws" {
+        if let Some((wire_bytes, send_us, first_read_us, deflate)) = transfer {
             eprintln!(
                 "timing {}",
                 json!({"mode":a.mode,"queued_ms":self.queued_us/1000,
+                    "wire_bytes":wire_bytes,"send_us":send_us,"first_read_us":first_read_us,"deflate":deflate,
                     "queue_us":self.queued_us,"upload_us":self.uploaded_us-self.queued_us,
                     "admission_us":self.admitted_us-self.uploaded_us,
                     "dispatch_us":t.submitted_us-self.admitted_us,"submitted_us":t.submitted_us,

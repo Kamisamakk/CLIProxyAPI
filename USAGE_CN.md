@@ -6,7 +6,7 @@
 
 ## 快速启动
 
-2.0.1 默认启用 Codex，可通过[供应商配置](PROVIDERS_CN.md)添加 OpenAI 兼容 Chat 服务或仅启用 Chat。以下默认启动方式沿用 Codex 登录。
+2.0.2 默认启用 Codex，可通过[供应商配置](PROVIDERS_CN.md)添加 OpenAI 兼容 Chat 服务或仅启用 Chat。以下默认启动方式沿用 Codex 登录。
 
 Windows x64 可下载[正式版压缩包](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest)，核对 SHA-256 后解压。启动前准备本机 CLIProxyAPI 格式的配置和已获授权的 Codex 登录文件。双击 `workbuddy-rs.exe` 或在 PowerShell 运行它，保持进程运行即可。发行包不包含账号、密钥、认证文件或会话数据库。
 
@@ -14,7 +14,7 @@ Windows x64 可下载[正式版压缩包](https://github.com/Kamisamakk/CLIProxy
 
 ## 从源码构建
 
-安装 Rust stable 和 Windows MSVC C++ 构建工具，在仓库根目录运行。服务的构建和运行都不需要 Go 或 Python。
+安装 Rust 1.95 或更高版本、Git 和 Windows MSVC C++ 构建工具，在仓库根目录运行。服务的构建和运行都不需要 Go 或 Python。
 
 ```powershell
 cargo test --release --locked
@@ -33,6 +33,7 @@ OpenAI SDK 的 base URL 取 `http://127.0.0.1:8318/v1`。先通过 [健康检查
 | WB_RS_KEY | 可选。进程内单独的本机客户端密钥，覆盖配置文件里的客户端密钥 |
 | WB_RS_PROVIDERS | 可选的供应商 YAML 文件路径。未指定时仅启用 Codex |
 | WB_RS_DRAIN_FILE | 可选的排空标记文件绝对路径，详见[维护时排空](PROVIDERS_CN.md#维护时排空) |
+| WB_RS_WS_DEFLATE | 默认 1，协商 WebSocket 压缩。设为 0 可关闭，重启生效 |
 | WB_RS_PRECONNECT | 默认为 1，设为 0 可关闭提前握手。两种模式都允许同会话安全续接 |
 | WB_RS_UPLOAD_MS | 入队取得执行权后本机接收正文的时限。默认 30000 毫秒，支持 100 至 300000 毫秒，不影响模型生成时间 |
 | WB_RS_TOOL_PROTOCOL | 默认 batch。typed 使用文本块，compact 为只接收 JSON 的实验模式 |
@@ -75,6 +76,14 @@ OpenAI SDK 的 base URL 取 `http://127.0.0.1:8318/v1`。先通过 [健康检查
 - `upstream_to_text_us` 记录 WS 写完后等到首个非空正文帧的时间。`text_projection_us` 为从收到该帧到编码好流式事件的本地耗时，未包含客户端读取。两项均以微秒计。
 - `server_total_ms` 是上游报告的整轮时长，单位毫秒。该字段可能缺失，不可与首字阶段相加。见[续轮首字分段报告](FOLLOWUP_CN.md)。
 
+## 出站诊断
+
+2.0.2 的 WS 库固定到与 Codex CLI 0.177.4 一致的 Git 提交，首次构建需能下载 Git 依赖。保持默认服务档位。通过已有本机代理建立隧道时，若实际请求等待的连接在 1.5 秒后仍没有建好 TCP、CONNECT 与 TLS，可额外尝试一次同代理、同目标的 TLS 连接。全进程每 30 秒最多触发一次。不会重复提交模型请求。直连与其他 Chat 供应商不使用此逻辑。
+
+- `dial` 的 `tcp_us`、`connect_us`、`tls_us`、`upgrade_us` 为胜出连接的分段耗时。路径 single 表示常规连接，primary 和 alternate 表示触发竞争后胜出的连接。`handshake_ms` 包含整段拨号等待，避免重复相加。
+- `timing` 的 `wire_bytes` 为本次 WS 写入到底层套接字的字节数，线上包含 TLS 开销。`send_us` 包括等待可写、必要的压缩和刷新缓冲区。`first_read_us` 是刷新后首次从底层套接字读到新数据的时间，可能包含控制消息。`first_frame_ms`、`created_ms`、`text_ms` 分别对应首个 WS 文本帧、创建事件和首段正文。
+- `deflate` 表示握手协商结果。未协商成功的普通连接仍可继续。压缩开关不改变推理参数或额度。[网络对照报告](NETWORK_CN.md)
+
 ## 可复现实验
 
 构建服务只需 Rust 工具链。以下辅助脚本使用 Python 3.10+。离线 WebSocket 测试需要 `websockets` 14 或更高版本。为防止误用，模拟构建只允许本机模拟上游。Windows 下在项目根目录执行以下命令。
@@ -84,6 +93,7 @@ python -B bench/bench_three.py --self-test
 cargo build --release --locked --features mock --target-dir target/mock
 $mock = "target/mock/release/workbuddy-rs.exe"
 python -B bench/trace_tools.py --rust-only --rust-mock $mock --rows 1800
+python -B bench/bench_compression.py $mock
 python -B bench/guard_local.py --rust-mock $mock --expiry --reaper --dial --routing --idle --admission
 python -B bench/recover_local.py --rust-mock $mock
 python -B bench/soak_local.py --rust-mock $mock --seconds 360 --sessions 12 --delay-ms 60 --pause-ms 50 --reorder-every 2
@@ -107,4 +117,4 @@ python -B bench/bench_three.py --native-timing --rust-pid <Rust进程号> --rust
 
 ## 跨版本检查
 
-将 2.0.0 和 2.0.1 分别编译为独立模拟程序。使用 `python -B bench/guard_local.py --rust-mock <2.0.1模拟程序> --previous-mock <2.0.0模拟程序> --idle --admission --routing --expiry --reaper --dial` 验证升级和回滚。两个进程轮流打开同一份临时防重库，不会操作生产收据。
+将 2.0.1 和 2.0.2 分别编译为独立模拟程序。使用 `python -B bench/guard_local.py --rust-mock <2.0.2模拟程序> --previous-mock <2.0.1模拟程序> --idle --admission --routing --expiry --reaper --dial` 验证升级和回滚。两个进程轮流打开同一份临时防重库，不会操作生产收据。

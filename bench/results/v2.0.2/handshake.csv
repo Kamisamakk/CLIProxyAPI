@@ -1,0 +1,10 @@
+block,client,standby,deflate,tcp_ms,proxy_ms,tls_ms,upgrade_ms,overall_ms
+flow,rust,true,true,0.503,1.062,291.539,330.927,624
+flow,rust,true,true,0.365,13.833,213.453,357.278,584
+flow,rust,true,true,0.376,23.513,217.119,399.257,640
+flow,rust,true,true,0.33,16.045,224.593,489.47,730
+flow,plain,true,false,0.484,0.794,297.752,322.962,621
+flow,plain,true,false,0.292,0.589,332.882,395.523,729
+flow,plain,true,false,0.455,0.926,493.387,451.998,946
+check,rust,true,true,0.39,17.77,826.666,539.258,1384
+check,rust,true,true,0.321,0.987,240.484,329.6,571

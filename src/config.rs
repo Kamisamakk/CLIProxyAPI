@@ -38,6 +38,7 @@ struct Yaml {
 }
 
 pub struct Config {
+    pub deflate: bool,
     pub port: u16,
     pub state: PathBuf,
     pub proxy: Option<String>,
@@ -83,6 +84,7 @@ impl Config {
     #[cfg(test)]
     pub(crate) fn sample() -> Self {
         Self {
+            deflate: true,
             port: 8318,
             state: PathBuf::new(),
             proxy: None,
@@ -106,6 +108,11 @@ impl Config {
                 .or_else(|| env::var_os("HOME"))
                 .ok_or("no user directory")?,
         );
+        let deflate = match env::var("WB_RS_WS_DEFLATE").as_deref() {
+            Ok("1") | Err(env::VarError::NotPresent) => true,
+            Ok("0") => false,
+            _ => return Err("invalid WB_RS_WS_DEFLATE"),
+        };
         let state = setting("WB_RS_STATE", home.join(".workbuddy-rs"));
         #[cfg(feature = "mock")]
         {
@@ -125,6 +132,7 @@ impl Config {
                 return Err("test state and key required");
             }
             Ok(Self {
+                deflate,
                 port,
                 state,
                 proxy: None,
@@ -185,6 +193,7 @@ impl Config {
                 }
             };
             Ok(Self {
+                deflate,
                 port,
                 state,
                 auth_dir,
