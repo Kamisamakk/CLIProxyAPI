@@ -18,7 +18,7 @@ pub struct App {
     pub admission: Arc<Semaphore>,
     pub upload: Duration,
 
-    pub stats: metrics::ToolStats,
+    pub stats: metrics::Stats,
 }
 
 pub type Shared = Arc<App>;
@@ -51,7 +51,7 @@ pub async fn start() -> Result<(), &'static str> {
         sessions: Sessions::default(),
         admission: Arc::new(Semaphore::new(128 << 20)),
 
-        stats: metrics::ToolStats::default(),
+        stats: metrics::Stats::default(),
         upload: Duration::from_millis(match std::env::var("WB_RS_UPLOAD_MS") {
             Ok(v) => v
                 .parse::<u64>()

@@ -1,10 +1,12 @@
 # WorkBuddy Rust Bridge
 
-**2.0.0** · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](BENCHMARKS_CN.md)
+**2.0.1** · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](BENCHMARKS_CN.md)
 
 One Rust process exposes Chat Completions on `127.0.0.1:8318`. The default Codex adapter keeps session-owned WebSockets and verified incremental context. Optional OpenAI-compatible endpoints use explicit model names and independent HTTP pools. WorkBuddy authorizes and executes tools.
 
-## Go vs. Rust vs. native Codex
+2.0.1 reduces duplicate work, response copies and idle handshakes. In four new pairs, follow-up text arrived in 2.79 s on Rust and 2.13 s on Go. Rust and the local test client accounted for about 1.14 ms outside the upstream wait. The three-client table below covers 2.0.0.
+
+## Go vs. Rust vs. native Codex · 2.0.0
 
 Three matched groups on Windows x64, using the same account, GPT-6.3 Astra, max reasoning and the default tier. Latencies are medians.
 

@@ -1,5 +1,7 @@
 # WorkBuddy Rust Bridge 2.0.0 实测
 
+最新的 [2.0.1 续轮首字分段实测](FOLLOWUP_CN.md)单独列出。以下为 2.0.0 的三端完整对照。
+
 [中文首页](README_CN.md) · [单进程架构](ARCHITECTURE_CN.md) · [27 条脱敏记录](bench/results/go-rust-codex.csv) · [工具回传分解](bench/results/tool-handoff.csv) · [复现方法](USAGE_CN.md#三端线上对照)
 
 **首字、首工具和资源占用是这次 Rust 的优势。** 双工具任务全程与 Go 仅差约 40 毫秒，原生快约 1.44 秒。Rust 的续轮出字、工具后段仍落后于 Go。三组样本无法证明稳定的速度排名。

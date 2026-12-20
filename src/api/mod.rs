@@ -70,7 +70,7 @@ async fn chat(State(app): State<Shared>, request: Request) -> Response {
         Ok(v) => v,
         Err(e) => return failure(e),
     };
-    let queued_ms = started.elapsed().as_millis();
+    let queued_us = started.elapsed().as_micros();
     let headers = request.headers().clone();
     let (body, capacity) =
         match tokio::time::timeout(app.upload, upload(request, app.admission.clone())).await {
@@ -88,7 +88,7 @@ async fn chat(State(app): State<Shared>, request: Request) -> Response {
             caller,
             session,
             started,
-            queued_ms,
+            queued_us,
             capacity,
             heavy,
         },

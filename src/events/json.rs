@@ -12,6 +12,13 @@ pub(crate) fn parse(raw: &str) -> Checked<Value> {
         .map(|v| v.0)
         .map_err(|_| INVALID)
 }
+// Deserialize the HTTP bytes directly. The same visitor rejects duplicate
+// keys and serde_json validates UTF-8 while decoding each string.
+pub(crate) fn parse_bytes(raw: &[u8]) -> Checked<Value> {
+    serde_json::from_slice::<Unique>(raw)
+        .map(|v| v.0)
+        .map_err(|_| INVALID)
+}
 struct Unique(Value);
 struct UniqueVisitor;
 impl<'de> Deserialize<'de> for Unique {
@@ -55,11 +62,11 @@ impl<'de> Visitor<'de> for UniqueVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
         let mut out = Map::new();
         while let Some(key) = map.next_key::<String>()? {
-            if out.contains_key(&key) {
+            let serde_json::map::Entry::Vacant(entry) = out.entry(key) else {
                 return Err(de::Error::custom("duplicate key"));
-            }
+            };
             let Unique(v) = map.next_value()?;
-            out.insert(key, v);
+            entry.insert(v);
         }
         Ok(Unique(Value::Object(out)))
     }

@@ -3,6 +3,22 @@ use crate::protocol::{BATCH_LIMIT, MAX_ARGUMENT_BYTES, MAX_CALL_ID_BYTES};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+#[test]
+fn strict_byte_parser_rejects_invalid_utf8_duplicate_keys_and_trailing_input() {
+    for invalid in [
+        &b"{\"a\":\"\xff\"}"[..],
+        br#"{"a":{"id":1,"\u0069d":2}}"#,
+        br#"{}[]"#,
+    ] {
+        assert!(super::parse_bytes(invalid).is_err());
+    }
+    let text = r#"{"a":["中文","\u4f60\u597d",null,12,{"y":1,"x":true}]}"#;
+    assert_eq!(
+        super::parse_bytes(text.as_bytes()).unwrap().to_string(),
+        super::parse(text).unwrap().to_string()
+    );
+}
+
 fn stream(batch: bool) -> Events {
     Events::new(
         "test-model",

@@ -1,4 +1,4 @@
-# WorkBuddy Rust Bridge 2.0.0 单进程架构
+# WorkBuddy Rust Bridge 2.0.1 单进程架构
 
 [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [三端实测](BENCHMARKS_CN.md)
 
@@ -33,6 +33,10 @@ flowchart TD
 | [core](src/core.rs) | 两种上游共同使用的增量、终态、解码错误和工具策略类型 |
 | [state](src/state/) | 隔离会话、合并并发授权读取、保存已交付摘要与工具归属 |
 | [metrics](src/metrics.rs) · [activity](src/engine/activity.rs) | 按调用方统计工具回传和活动，提供排空判断 |
+
+## 续轮计时
+
+[首字分段实测](FOLLOWUP_CN.md)记录了本机准入、上游首帧、正文和下游编码。WebSocket 等待只在写完后起表。只有尚未生成内容且上游明确拒绝父响应时才能重建。生成开始后无需再保留请求树。会话复用不补充备用握手，新连接完成提交后仍可补充。
 
 ## 请求与响应
 

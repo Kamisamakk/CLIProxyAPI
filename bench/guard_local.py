@@ -371,6 +371,8 @@ def reaper(client, mock):
           and len(mock.observed) == 1, "duplicate_changed_parent")
     # Cross a real reaper tick, well before the session's 150 s idle timeout.
     time.sleep(16)
+    with mock.lock:
+        sockets_before = len(mock.sockets)
     request["messages"].extend([first["choices"][0]["message"],
                                 {"role": "tool", "tool_call_id": "call_guard", "content": "answer"}])
     status, final = client.tool_turn(request, lane, message_id)
@@ -385,6 +387,13 @@ def reaper(client, mock):
                same_socket=socket == mock.observed[0][0], previous_response=bool(wire.get("previous_response_id")),
                input_count=len(wire["input"]))
     check(continued, "live_parent_lost_after_409")
+    # The delayed follow-up arrives long after the standby refill throttle.
+    # It owns a live connection, so it must not open another unused socket.
+    time.sleep(0.4)
+    with mock.lock:
+        added = len(mock.sockets) - sockets_before
+    local.emit("standby_replenishment", new_handshakes=added, creates=len(mock.observed))
+    check(added == 0, "unexpected_background_handshake")
 
 
 def routing(client, mock):

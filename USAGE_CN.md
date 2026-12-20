@@ -6,7 +6,7 @@
 
 ## 快速启动
 
-2.0.0 默认启用 Codex，可通过[供应商配置](PROVIDERS_CN.md)添加 OpenAI 兼容 Chat 服务或仅启用 Chat。以下默认启动方式沿用 Codex 登录。
+2.0.1 默认启用 Codex，可通过[供应商配置](PROVIDERS_CN.md)添加 OpenAI 兼容 Chat 服务或仅启用 Chat。以下默认启动方式沿用 Codex 登录。
 
 Windows x64 可下载[正式版压缩包](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest)，核对 SHA-256 后解压。启动前准备本机 CLIProxyAPI 格式的配置和已获授权的 Codex 登录文件。双击 `workbuddy-rs.exe` 或在 PowerShell 运行它，保持进程运行即可。发行包不包含账号、密钥、认证文件或会话数据库。
 
@@ -55,7 +55,7 @@ OpenAI SDK 的 base URL 取 `http://127.0.0.1:8318/v1`。先通过 [健康检查
 - 已鉴权客户端可用 `GET /v1/bridge/stats` 查看每个本机密钥最近 256 次已完成的工具回传。可查看各供应商分组和当前排空状态。返回增量命中、超过 5 秒次数、排队、入口到提交、服务端与总耗时分布。P50 和 P95 使用向上取整的顺位，缺失服务端时长的样本不计入该项。各项不能简单相加。只在内存保留数值和标志，进程退出即清空。
 
 - 使用 Axum、Tokio 和单一 Responses WebSocket 读取路径。借鉴 [cliproxy-rs 中的连接归属与生命周期](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/crates/cpa-exec/src/codex_ws.rs)，每个调用方、对话和子代理有独立 FIFO。请求头通过鉴权后先入队，再接收和解析正文。上游身份或模型变化即撤销旧连接。最多保留 32 个会话，每个会话最多 8 个等待请求，空闲 150 秒后失效。
-- 启动和正常 WebSocket 提交可触发一次预连接。最多储备 1 条未使用的连接，按登录文件和令牌版本隔离。握手不带会话头，不发模型请求，不定时补仓。首次使用才随请求写入 prompt_cache_key。取走的连接永远不回公共槽位。超过 55 秒、上游关闭或带残留业务帧的预连接会被弃用。刚启动、长时间闲置或多会话同时首发仍可能等待建连。
+- 启动和新建连接的首次 WebSocket 提交可触发一次预连接。最多储备 1 条未使用的连接，按登录文件和令牌版本隔离。握手不带会话头，不发模型请求，不定时补仓。首次使用才随请求写入 prompt_cache_key。取走的连接永远不回公共槽位。超过 55 秒、上游关闭或带残留业务帧的预连接会被弃用。刚启动、长时间闲置或多会话同时首发仍可能等待建连。
 - 借鉴 [Codex 客户端的增量请求](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/client.rs)，核对历史摘要、上一轮可见输出、工具和请求参数后，才在原连接上复用 previous_response_id。编辑消息、变更工具、断线或无法证明连续时发送完整历史。仅在上游明确拒绝关联的旧响应且无输出时，允许一次完整重建。
 - WorkBuddy 继续使用 Chat Completions，支持文本流、非流式回复、图片输入、工具与推理摘要。支持的 Astra 函数组合使用 [Responses Lite](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/tests/suite/responses_lite.rs) 的 additional_tools，声明一次 JSON 批次。只接收名单内的函数，成批校验后按调用 ID 交付，结果可逆序返回。授权、业务参数校验和执行仍在 WorkBuddy。程序不执行模型给出的程序代码。
 - 默认 batch 用有序 JSON 数组字符串回传工具结果，typed 改用 `input_text` 内容块。单个文本块和普通字符串均可增量回传。多模态输出、父响应丢失或历史改写后，完整重建时保留真实函数声明，并按原始调用顺序复位结果，不编造旧外层 ID。实验模式 compact 使用 functions 命名空间下的 wb_calls，输入只接受 JSON 二元组数组。它没有运行 JavaScript 的能力。
@@ -66,6 +66,14 @@ OpenAI SDK 的 base URL 取 `http://127.0.0.1:8318/v1`。先通过 [健康检查
 - 日志区分 `dial=ready`（提前完成握手）、`joining`（等待同一次握手）、`cold`（现场建连）、`session`（同一会话）和 `fallback`（HTTP）。`handshake_ms` 包含隧道和握手，`wait_ms` 仅统计当前请求等连接的耗时。`release_us` 记录终态交付校验后的本机处理时间，工具批次包含收据提交。
 - 每个已验证的 WS 终态附一行 `timing`。时间从提交后开始，用单调时钟记录第一帧、response.created、首个正文、计时帧和终态。按[原生客户端的计时事件](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-api/src/endpoint/responses_websocket.rs#L1320-L1347)只提取白名单数值，未返回的字段保持缺失。计时不参与业务顺序判断，不等待额外帧。日志不写入服务端状态内容、鉴权头、提示、回复或工具参数。
 - Codex 路由支持内置 GPT 模型。通过公开模型 ID 选择额外的 [Chat 供应商](PROVIDERS_CN.md)。服务层级固定 default。当前公开接口包括健康检查、模型列表、Chat Completions 和桥接统计。模型列表不保证账号具有上游权限。
+
+## 续轮首字诊断
+
+2.0.1 在按密钥隔离的 `GET /v1/bridge/stats` 中增加 `codex_text_followups`。独立保留最近 256 次已完成、有正文且成功增量续接的流式用户轮次。工具回传有独立窗口，未进入本统计的失败请求另查 `turn_failed` 静态错误码。
+
+- `before_submit_us` 记录本机请求头准入至提交上游。日志中的 `queue_us`、`upload_us`、`admission_us`、`dispatch_us` 是该时段内依次经历的四段，包含鉴权排队、收包、校验及构造提交。发生父响应重建时，`rebuilt` 为 true，提交时间包含首次尝试。
+- `upstream_to_text_us` 记录 WS 写完后等到首个非空正文帧的时间。`text_projection_us` 为从收到该帧到编码好流式事件的本地耗时，未包含客户端读取。两项均以微秒计。
+- `server_total_ms` 是上游报告的整轮时长，单位毫秒。该字段可能缺失，不可与首字阶段相加。见[续轮首字分段报告](FOLLOWUP_CN.md)。
 
 ## 可复现实验
 
@@ -99,4 +107,4 @@ python -B bench/bench_three.py --native-timing --rust-pid <Rust进程号> --rust
 
 ## 跨版本检查
 
-将 1.2.0 和 2.0.0 分别编译为独立模拟程序。使用 `python -B bench/guard_local.py --rust-mock <2.0.0模拟程序> --previous-mock <1.2.0模拟程序> --idle --admission --routing --expiry --reaper --dial` 验证升级和回滚。两个进程轮流打开同一份临时防重库，不会操作生产收据。
+将 2.0.0 和 2.0.1 分别编译为独立模拟程序。使用 `python -B bench/guard_local.py --rust-mock <2.0.1模拟程序> --previous-mock <2.0.0模拟程序> --idle --admission --routing --expiry --reaper --dial` 验证升级和回滚。两个进程轮流打开同一份临时防重库，不会操作生产收据。

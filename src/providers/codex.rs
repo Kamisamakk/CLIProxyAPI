@@ -185,15 +185,32 @@ impl Runtime {
                     wire["client_metadata"]["x-codex-ws-stream-request-start-ms"] =
                         json!(now.as_millis().to_string());
                 }
+                // A verified batch delta inherits its schema. The replay
+                // history can be huge even if the only output is a short
+                // result string. Keep large ordinary tool frames bounded.
+                let small_batch = plan.batch
+                    && plan.mode == "tool_delta"
+                    && wire["input"][0]["output"]
+                        .as_str()
+                        .is_some_and(|s| s.len() <= 8192);
+                let small_text = plan.mode == "delta"
+                    && wire.get("tools").is_none()
+                    && wire["input"][0]["content"].as_array().is_some_and(|c| {
+                        c.len() == 1 && c[0]["text"].as_str().is_some_and(|v| v.len() <= 8192)
+                    });
                 let frame = turn
                     .app
                     .work
-                    .run(turn.heavy && plan.mode != "delta", || {
+                    .run(turn.heavy && !small_batch && !small_text, || {
                         Upstream::encode(wire, true)
                     })
                     .await?;
                 let (upstream, len) = Upstream::send(socket, frame).await?;
-                self.standby.fill(cfg, &a, &turn.model);
+                // Only new connections consume standby capacity. A long
+                // tool chain must not dial another TLS session every 55s.
+                if !reused {
+                    self.standby.fill(cfg, &a, &turn.model);
+                }
                 (upstream, len, "ws")
             } else {
                 history = History::default();

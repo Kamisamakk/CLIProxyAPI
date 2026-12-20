@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use self::items::Item;
-pub(crate) use self::json::parse;
+pub(crate) use self::json::{parse, parse_bytes};
 
 type Checked<T> = Result<T, &'static str>;
 const INVALID: &str = "invalid_response_frame";
@@ -54,7 +54,7 @@ pub struct Events {
     response_id: String,
     seq: Option<u64>,
     started: bool,
-    generated: bool,
+    pub(crate) generated: bool,
     ended: bool,
     items: Vec<Item>,
     text: String,

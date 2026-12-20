@@ -81,7 +81,7 @@ impl Exchange {
         }
     }
     pub fn can_rebuild(&self) -> bool {
-        matches!(self,Self::Codex(a) if a.previous.is_some())
+        matches!(self,Self::Codex(a) if a.previous.is_some() && !a.events.generated)
     }
     pub fn telemetry(&self) -> Telemetry<'_> {
         match self {

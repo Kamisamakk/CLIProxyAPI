@@ -177,6 +177,26 @@ impl History {
                 }
             }
         }
+        let lite_text = request["model"] == "gpt-6.3-astra"
+            && request
+                .get("tools")
+                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            && request.get("tool_choice").is_none()
+            && historical_ids.is_empty()
+            && messages.iter().all(|m| {
+                let c = &m["content"];
+                c.is_string()
+                    || c.as_array().is_some_and(|parts| {
+                        !parts.is_empty()
+                            && parts.iter().all(|p| {
+                                matches!(
+                                    p["type"].as_str(),
+                                    Some("text" | "input_text" | "output_text")
+                                ) && p["text"].is_string()
+                                    && only(p, &["type", "text"])
+                            })
+                    })
+            });
         let mut options = Sha256::new();
         let mut fields: Vec<_> = request
             .as_object()
@@ -194,6 +214,9 @@ impl History {
         }
         feed(&mut options, &wire["prompt_cache_key"], false);
         feed(&mut options, &json!(protocol as u8), false);
+        // A new image can change the wire policy even when the client's
+        // explicit options are unchanged. Never mix the two parent modes.
+        options.update([u8::from(lite_text)]);
         let mut proof = Proof {
             turn: uuid::Uuid::new_v4(),
             options: options.finalize().into(),
@@ -303,13 +326,6 @@ impl History {
         if mode == "full" {
             input = full_input(if hoist { &messages[1..] } else { messages })?;
         }
-        let lite_text = request["model"] == "gpt-6.3-astra"
-            && request
-                .get("tools")
-                .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-            && request.get("tool_choice").is_none()
-            && historical_ids.is_empty()
-            && messages.iter().all(|m| m["content"].is_string());
         if proof.batch || lite_text {
             if proof.batch && mode == "full" {
                 input.insert(

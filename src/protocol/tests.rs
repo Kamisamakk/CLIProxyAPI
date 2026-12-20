@@ -595,3 +595,29 @@ fn plain_text_and_small_tool_system_placement() {
     let p = h.prepare(&r, "cache").unwrap();
     assert_eq!(p.wire["input"][0]["role"], "developer");
 }
+
+#[test]
+fn lite_text_blocks_keep_policy_but_images_start_a_full_request() {
+    let mut h = History::default();
+    let mut r = request();
+    let p = h.prepare(&r, "cache").unwrap();
+    let a = json!({"role":"assistant","content":"OK"});
+    h.commit(p, "resp_text", &a, None);
+    r["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":[{"type":"text","text":"OK"}]}),
+        json!({"role":"user","content":[{"type":"input_text","text":"next"}]}),
+    ]);
+    let p = h.prepare(&r, "cache").unwrap();
+    assert_eq!(p.mode, "delta");
+    assert_eq!(p.wire["reasoning"]["context"], "all_turns");
+    assert_eq!(p.wire["previous_response_id"], "resp_text");
+    r["messages"][3]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}));
+    let p = h.prepare(&r, "cache").unwrap();
+    assert_eq!(p.mode, "full");
+    assert!(p.wire.get("previous_response_id").is_none());
+    assert_eq!(p.wire["input"][3]["content"][1]["type"], "input_image");
+    assert!(p.wire["reasoning"].get("context").is_none());
+}

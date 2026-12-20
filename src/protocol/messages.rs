@@ -64,7 +64,21 @@ pub(crate) fn canonical_calls(message: &Value) -> Option<Value> {
         }
         let parsed = crate::events::parse(raw).ok()?;
         if let Some(value) = canonical_arguments(raw, parsed) {
-            let updated = copy.get_or_insert_with(|| message.clone());
+            let updated = copy.get_or_insert_with(|| {
+                // These fields are already excluded from the assistant
+                // history proof and never participate in argument checks.
+                Value::Object(
+                    message
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .filter(|(name, _)| {
+                            !matches!(name.as_str(), "reasoning" | "reasoning_content")
+                        })
+                        .map(|(name, v)| (name.clone(), v.clone()))
+                        .collect(),
+                )
+            });
             updated["tool_calls"][i]["function"]["arguments"] = Value::String(value);
         }
     }

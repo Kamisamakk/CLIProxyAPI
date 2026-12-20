@@ -19,7 +19,7 @@ pub struct Admission {
     pub caller: Hash,
     pub session: OwnedMutexGuard<Session>,
     pub started: Instant,
-    pub queued_ms: u128,
+    pub queued_us: u128,
     pub capacity: OwnedSemaphorePermit,
     pub heavy: bool,
 }
@@ -32,16 +32,16 @@ impl Turn {
             caller,
             session,
             started,
-            queued_ms,
+            queued_us,
             capacity,
             heavy,
         } = a;
+        let uploaded_us = started.elapsed().as_micros();
         let boundary = session.link.as_ref().and_then(|l| l.history.boundary());
         let (req, model, route, summary, keys) = app
             .work
             .run(heavy, || {
-                let req = events::parse(std::str::from_utf8(&body).map_err(|_| "invalid_json")?)
-                    .map_err(|_| "invalid_json")?;
+                let req = events::parse_bytes(&body).map_err(|_| "invalid_json")?;
                 let model = req["model"].as_str().ok_or("unknown_model")?.to_owned();
                 let route = app.catalog.resolve(&model)?;
                 if req.get("service_tier").is_some_and(|v| v != "default") {
@@ -56,7 +56,7 @@ impl Turn {
                 let summary = Summary::scan(
                     &req["messages"],
                     boundary,
-                    Identity::needs_history(&headers) || can_issue,
+                    Identity::needs_history(&headers, can_issue),
                     legacy,
                 );
                 let keys =
@@ -81,33 +81,32 @@ impl Turn {
             .map(|(key, legacy)| app.receipts.reserve(key, legacy))
             .transpose()?;
         let stream = req["stream"].as_bool().unwrap_or(false);
-        let tool_caller = req["messages"]
+        let tool_result = req["messages"]
             .as_array()
             .and_then(|m| m.last())
-            .filter(|m| m["role"] == "tool")
-            .map(|_| caller);
-        let (bound_owner, final_bound) =
-            if id.persistent && (tool_caller.is_some() || app.catalog.has_chat()) {
-                app.work
-                    .run(heavy, || {
-                        app.receipts.check_history(
-                            &id.lane,
-                            req["messages"].as_array().unwrap(),
-                            route.scope(&model),
-                            session.pending,
-                        )
-                    })
-                    .await?
-            } else {
-                (None, false)
-            };
+            .is_some_and(|m| m["role"] == "tool");
+        let (bound_owner, final_bound) = if id.persistent && (tool_result || app.catalog.has_chat())
+        {
+            app.work
+                .run(heavy, || {
+                    app.receipts.check_history(
+                        &id.lane,
+                        req["messages"].as_array().unwrap(),
+                        route.scope(&model),
+                        session.pending,
+                    )
+                })
+                .await?
+        } else {
+            (None, false)
+        };
         // A drain can only continue an already verified pending tool chain.
         // New requests cannot bypass the gate with an invented tool ID.
         if app.activity.draining().await {
             let waiting = session
                 .pending
                 .is_some_and(|b| ticket.waiting_for(&id.lane, b.group));
-            if tool_caller.is_none() || !final_bound || !waiting {
+            if !tool_result || !final_bound || !waiting {
                 return Err("draining");
             }
         }
@@ -126,9 +125,12 @@ impl Turn {
             stream,
             model,
             started,
-            queued_ms,
+            queued_us,
+            uploaded_us,
+            admitted_us: started.elapsed().as_micros(),
             heavy,
-            tool_caller,
+            caller,
+            tool_result,
         })
     }
 }

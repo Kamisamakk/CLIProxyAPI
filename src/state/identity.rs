@@ -25,12 +25,14 @@ impl Identity {
     pub fn new(caller: &Hash, h: &HeaderMap) -> Result<Self, &'static str> {
         let convo = one(h, "x-conversation-id")?.or(one(h, "x-session-id")?);
         // Missing conversation IDs must not turn into a shared global session.
-        let anonymous = Uuid::new_v4().to_string();
+        let conversation = convo
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(Uuid::new_v4().to_string()));
         let agent = one(h, "x-agent-id")?.unwrap_or("");
         let session = one(h, "x-session-id")?.unwrap_or("");
         let lane = digest(&[
             caller,
-            convo.unwrap_or(&anonymous).as_bytes(),
+            conversation.as_bytes(),
             agent.as_bytes(),
             session.as_bytes(),
         ]);
@@ -53,15 +55,18 @@ impl Identity {
         self.receipt_from(caller, h, Some(body), &scan)
     }
 
-    pub fn needs_history(h: &HeaderMap) -> bool {
+    pub fn needs_history(h: &HeaderMap, can_issue: bool) -> bool {
+        // An explicit key identifies the operation on its own. The independent
+        // prefix proof for context continuity must still be checked.
         !h.contains_key("idempotency-key")
-            && [
-                "x-conversation-message-id",
-                "x-conversation-request-id",
-                "x-request-id",
-            ]
-            .iter()
-            .any(|k| h.contains_key(*k))
+            && (can_issue
+                || [
+                    "x-conversation-message-id",
+                    "x-conversation-request-id",
+                    "x-request-id",
+                ]
+                .iter()
+                .any(|k| h.contains_key(*k)))
     }
 
     pub fn receipt_from(
@@ -133,6 +138,24 @@ impl Identity {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn explicit_key_does_not_need_a_history_receipt() {
+        let mut h = HeaderMap::new();
+        assert!(!Identity::needs_history(&h, false));
+        assert!(Identity::needs_history(&h, true));
+        h.insert("x-request-id", "trace".parse().unwrap());
+        assert!(Identity::needs_history(&h, false));
+        h.insert("idempotency-key", "operation".parse().unwrap());
+        assert!(!Identity::needs_history(&h, true));
+        let id = Identity::new(&[2; 32], &h).unwrap();
+        let scan = crate::history::Summary::scan(&json!([]), None, false, false);
+        assert!(
+            id.receipt_from(&[2; 32], &h, None, &scan)
+                .unwrap()
+                .is_some()
+        );
+    }
+
     #[test]
     fn semantic_receipt_only_normalizes_transport_artifacts() {
         let mut headers = HeaderMap::new();

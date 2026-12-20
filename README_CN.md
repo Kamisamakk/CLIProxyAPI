@@ -1,10 +1,12 @@
 # WorkBuddy Rust Bridge
 
-**2.0.0** · [Windows x64 下载](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [架构图](ARCHITECTURE_CN.md) · [三端报告](BENCHMARKS_CN.md) · [English](README.md)
+**2.0.1** · [续轮首字分段报告](FOLLOWUP_CN.md) · [Windows x64 下载](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [架构图](ARCHITECTURE_CN.md) · [三端报告](BENCHMARKS_CN.md) · [English](README.md)
 
 一个 Rust 进程在 `127.0.0.1:8318` 为 WorkBuddy 提供 Chat Completions 接口。默认直连 Codex，保留 WebSocket 长连接、上下文增量和工具续接。可按模型名显式接入其他 OpenAI 兼容服务。WorkBuddy 负责工具授权和执行。
 
-## Go、Rust 和原生 Codex
+2.0.1 减少重复解析、响应复制和闲置握手。四组同账号实测中，Rust 续轮首字中位数 2.79 秒，Go 2.13 秒。Rust 本地及测量客户端合计约 1.14 毫秒。主要等待发生在上游写完到正文到达之间。下表保留 2.0.0 的三端对照。
+
+## Go、Rust 和原生 Codex · 2.0.0
 
 Windows x64，同账号、GPT-6.3 Astra、max 推理、默认额度。每端 3 组相同合成任务，耗时取中位数。
 
