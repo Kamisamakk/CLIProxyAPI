@@ -1,10 +1,10 @@
 use http::HeaderMap;
+#[cfg(not(feature = "mock"))]
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{env, path::PathBuf};
+#[cfg(not(feature = "mock"))]
+use std::{fs, path::Path};
 use subtle::ConstantTimeEq;
 
 pub type Hash = [u8; 32];
@@ -28,6 +28,7 @@ pub const MODELS: &[&str] = &[
     "gpt-5.6-terra",
 ];
 
+#[cfg(not(feature = "mock"))]
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "kebab-case")]
 struct Yaml {
@@ -40,6 +41,7 @@ pub struct Config {
     pub port: u16,
     pub state: PathBuf,
     pub proxy: Option<String>,
+    #[cfg(not(feature = "mock"))]
     pub auth_dir: PathBuf,
     keys: Vec<Hash>,
     #[cfg(feature = "mock")]
@@ -52,6 +54,7 @@ pub struct Account {
     pub scope: Hash,
 }
 
+#[cfg(not(feature = "mock"))]
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Login {
@@ -66,6 +69,7 @@ struct Login {
 fn setting(name: &str, default: PathBuf) -> PathBuf {
     env::var_os(name).map(PathBuf::from).unwrap_or(default)
 }
+#[cfg(not(feature = "mock"))]
 fn resolve(home: &Path, s: &str) -> PathBuf {
     if let Some(name) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
         home.join(name)
@@ -109,7 +113,6 @@ impl Config {
             Ok(Self {
                 port,
                 state,
-                auth_dir: PathBuf::new(),
                 proxy: None,
                 keys: vec![digest(&[key.as_bytes()])],
                 mock,

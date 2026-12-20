@@ -20,7 +20,9 @@ use tokio_tungstenite::{
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub const LIMIT: usize = 64 * 1024 * 1024;
+#[cfg(not(feature = "mock"))]
 const DEST: &str = "chatgpt.com:443";
+#[cfg(not(feature = "mock"))]
 const WSS: &str = "wss://chatgpt.com/backend-api/codex/responses";
 const HTTPS: &str = "https://chatgpt.com/backend-api/codex/responses";
 
