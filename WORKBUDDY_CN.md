@@ -56,7 +56,16 @@ upstream:
     upstream-request-compression-min-bytes: 16384
 ```
 
-在同一会话连续发送两个请求。应用日志中 `workbuddy-ws` 或 `workbuddy-h2` 的 `reused=true` 表示复用成功。`full_bytes` 和 `wire_bytes` 分别为原始完整数据和实际构造的 WebSocket JSON 长度，均未计算网络压缩和协议开销。`setup_ms` 记录连接准备耗时。客户端应另测首字、首个工具调用、完整结束、缓存命中和错误率。
+在同一会话连续发送两个请求。应用日志中 `workbuddy-ws-timing` 或 `workbuddy-h2` 的 `reused=true` 表示复用成功。`full_bytes` 和 `frame_bytes` 分别为原始完整数据和实际构造的 WebSocket JSON 长度，均未计算网络压缩和协议开销。早期版本把后者称作 `wire_bytes`。
+
+| WebSocket 耗时字段 | 含义 |
+|---|---|
+| `prepare_ms`、`setup_ms`、`frame_ms`、`write_ms` | 依次记录请求准备、取得连接、构帧及日志、写入完成的分段耗时 |
+| `event_ms`、`output_ms` | 从写入完成到收到首个载荷、首个非空内容或工具参数的时间 |
+| `text_ms`、`tool_ms` | 从写入完成到正文首段、首个工具参数片段的时间。缺少参数片段时用已完成的工具项 |
+| `total_ms` | 本次执行器尝试的总时间。之前的凭据选择及失败尝试另计，入口总耗时看同一请求的访问日志 |
+
+首个事件、输出、正文和工具均相对写入完成计时，不能相加。未出现的事件记作 -1。工具参数首片不一定可以执行，端到端测试脚本另测首次获得完整参数的时间。
 
 ## 复现关键场景
 
@@ -70,8 +79,20 @@ upstream:
 
 ```sh
 python -B test/workbuddy_latency.py --mode paired --effort max --pairs 4 --turns 3 --rows 1800 --seed 261221 --port 8317
+python -B test/workbuddy_tools.py --mode paired --pairs 4 --rows 1800 --seed 261225 --port 8317
 ```
 
 每组交替首发客户端，使用相同的合成指令、历史、问题和预期答案。原生端通过常驻 Codex app-server 创建临时线程，单列线程初始化时间。桥接端直接调用 WorkBuddy 的 HTTP 接口，跳过界面。两边内置工具与环境不同，应同时查看实际输入 token。正文首字指首个非空正文片段，不含心跳、思考摘要和 HTTP 响应头。
 
 协议设计可对照 [Codex 客户端](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs)、[Chat Completions 增量续接](https://github.com/10/chatgpt-codex-proxy/blob/main/docs/TRANSLATION.md#implicit-continuation) 和 [CLIProxyAPI 工具循环方案](https://github.com/router-for-me/CLIProxyAPI/pull/7807)。
+
+## 与 cliproxy-rs 的取舍
+
+以下针对 [cliproxy-rs 986e143](https://github.com/vayungodara/cliproxy-rs/tree/986e1433f3cf12007a9f6c91ec509f02942e30e4) 的静态对照。其[公开基准](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/docs/BENCHMARKS.md)主要使用本地模拟上游，适合分析转译成本和并发。不能据此估计在线模型首字。
+
+| 维度 | Rust 参考实现 | 本分支 |
+|---|---|---|
+| HTTP 与 WebSocket | [Codex 执行器](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/crates/cpa-exec/src/codex.rs#L97-L119) 分开处理 HTTP 流和有状态的下游 WebSocket | 从 WorkBuddy 的 HTTP 请求识别会话，保留客户端 SSE，复用上游 WebSocket |
+| 工具结果 | [流与终态核对](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/crates/cpa-server/src/websocket_requests.rs#L661-L705) 根据调用 ID 合并工具数据 | 只对唯一匹配的调用补齐缺失字段，仅用于内部续接判断。有冲突即废弃续接依据，不改已经交给客户端的调用 |
+| 资源上限 | [连接保护](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/crates/cpa-exec/src/codex_ws.rs#L46-L78) 限制帧、消息和握手拒绝体 | 仅对 WorkBuddy 限制单条入站消息和解压后数据各 64 MiB、握手拒绝体 64 KiB。保留消息过大的 413 语义 |
+| 耗时 | [分阶段记录](https://github.com/vayungodara/cliproxy-rs/blob/986e1433f3cf12007a9f6c91ec509f02942e30e4/crates/cpa-server/src/usage_record.rs#L1394-L1413) | 关联入口与单次尝试，分别记录握手、上游事件、首个有效输出、正文和工具。新增计时字段不含正文和授权信息 |
