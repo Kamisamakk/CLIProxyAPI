@@ -19,8 +19,9 @@ import (
 )
 
 type codexWebsocketSessionStore struct {
-	mu       sync.Mutex
-	sessions map[string]*codexWebsocketSession
+	batchBackoff wbBatchBackoff
+	mu           sync.Mutex
+	sessions     map[string]*codexWebsocketSession
 }
 
 var globalCodexWebsocketSessionStore = &codexWebsocketSessionStore{

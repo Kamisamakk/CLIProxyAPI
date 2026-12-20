@@ -242,10 +242,15 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	wbIncremental := false
 	var wbTurn helps.WorkBuddyTurn
 	wbInline := false
+	var wbAllowed map[string]bool
 	if wb != nil {
 		framing := time.Now()
 		wbStats.setup = framing.Sub(dialStarted)
-		wire, mode, reused, proof := wb.wire(conn, clientBody)
+		wire, mode, reused, proof := wb.wire(conn, clientBody, prepared.wbPolicy)
+		if wb.batch {
+			wbAllowed = prepared.wbPolicy.batch
+			wbStats.batch = true
+		}
 		wbTurn, wbInline = proof, wb.inlineTools
 		wbStats.inlineTools = wbInline
 		wbIncremental = mode == "delta" || mode == "tool_delta"
@@ -528,7 +533,10 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
 
 			if (wbIncremental || wbInline) && !sawOutputDelta && len(bufferedChunks) == 0 && len(outputItemsByIndex) == 0 && len(outputItemsFallback) == 0 &&
-				((wbIncremental && wbMissingResponse(payload)) || (wbInline && wbToolsUnsupported(payload))) {
+				((wbIncremental && wbMissingResponse(payload)) || (wbInline && wbToolsUnsupported(payload)) || (wbAllowed != nil && wbBatchRejected(payload))) {
+				if wbAllowed != nil && !wbMissingResponse(payload) {
+					e.sessionStore().batchBackoff.disable(wbID, time.Now())
+				}
 				sess.clearActive(conn, readCh)
 				unlockStreamSession()
 				fellBackToHTTP = true
@@ -654,6 +662,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			if eventType == "response.output_item.done" {
 				collectCodexOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
 			}
+			var wbFrames [][]byte
 			completedPayload := payload
 			if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
 				sess.rememberEffort(payload, effortUpdate)
@@ -663,8 +672,15 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if eventType != "response.incomplete" {
 					if wb != nil {
-						wb.history.CompleteTurn(wbTurn, helps.WorkBuddyToolTerminal(completedPayload, outputItemsByIndex, outputItemsFallback))
-						wb.completed = true
+						var ok bool
+						wbFrames, ok = wb.recordTurn(wbTurn, completedPayload, outputItemsByIndex, outputItemsFallback, wbAllowed)
+						if !ok {
+							e.sessionStore().batchBackoff.disable(wbID, time.Now())
+							failure := cliproxyauth.NewRequestScopedError("Incomplete or invalid tool batch; no tools were dispatched.", http.StatusUnprocessableEntity)
+							sess.clearActive(conn, readCh)
+							unlockStreamSession()
+							return nil, failure
+						}
 					}
 					cacheCodexReasoningReplayFromCompleted(replayScope, completedPayload)
 				}
@@ -676,6 +692,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				publishCodexImageToolUsageWithOutputItems(ctx, reporter, clientBody, completedPayload, outputItemsByIndex, outputItemsFallback)
 			}
 
+			if wbAllowed != nil && wbHiddenBatchFrame(payload, eventType) {
+				continue
+			}
 			var currentChunks [][]byte
 			if cliproxyexecutor.DownstreamWebsocket(ctx) {
 				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
@@ -688,8 +707,12 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
 					payload = completedPayload
 				}
+				for _, frame := range wbFrames {
+					wbStats.batchReady()
+					currentChunks = append(currentChunks, helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, encodeCodexWebsocketAsSSE(frame), &param, claudeInputTokens)...)
+				}
 				line := encodeCodexWebsocketAsSSE(payload)
-				currentChunks = helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, line, &param, claudeInputTokens)
+				currentChunks = append(currentChunks, helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, line, &param, claudeInputTokens)...)
 			}
 
 			// !isTerminalEvent is redundant against the closed allow-list, which admits no terminal
@@ -957,6 +980,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			if eventType == "response.output_item.done" {
 				collectCodexOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
 			}
+			var wbFrames [][]byte
 			completedPayload := payload
 			if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
 				sess.rememberEffort(payload, effortUpdate)
@@ -966,8 +990,16 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if eventType != "response.incomplete" {
 					if wb != nil {
-						wb.history.CompleteTurn(wbTurn, helps.WorkBuddyToolTerminal(completedPayload, outputItemsByIndex, outputItemsFallback))
-						wb.completed = true
+						var ok bool
+						wbFrames, ok = wb.recordTurn(wbTurn, completedPayload, outputItemsByIndex, outputItemsFallback, wbAllowed)
+						if !ok {
+							e.sessionStore().batchBackoff.disable(wbID, time.Now())
+							failure := cliproxyauth.NewRequestScopedError("Incomplete or invalid tool batch; no tools were dispatched.", http.StatusUnprocessableEntity)
+							terminateReason = "invalid_batch"
+							terminateErr = failure
+							_ = send(cliproxyexecutor.StreamChunk{Err: failure})
+							return
+						}
 					}
 					cacheCodexReasoningReplayFromCompleted(replayScope, completedPayload)
 				}
@@ -1002,8 +1034,16 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			}
 			eventType = ojson.GetBytesNoCopy(payload, "type").String()
 			isIncomplete := eventType == "response.incomplete"
+			if wbAllowed != nil && wbHiddenBatchFrame(payload, eventType) {
+				continue
+			}
+			var chunks [][]byte
+			for _, frame := range wbFrames {
+				wbStats.batchReady()
+				chunks = append(chunks, helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, encodeCodexWebsocketAsSSE(frame), &param, claudeInputTokens)...)
+			}
 			line := encodeCodexWebsocketAsSSE(payload)
-			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, line, &param, claudeInputTokens)
+			chunks = append(chunks, helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, line, &param, claudeInputTokens)...)
 			for i := range chunks {
 				if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i], Incomplete: isIncomplete}) {
 					terminateReason = "context_done"
@@ -1031,6 +1071,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 // codexWebsocketPrepared contains the request pipeline output shared by the
 // ordinary per-response stream and subsequent creates on a duplex connection.
 type codexWebsocketPrepared struct {
+	wbPolicy             wbToolPolicy
 	from                 sdktranslator.Format
 	responseFormat       sdktranslator.Format
 	to                   sdktranslator.Format
@@ -1120,8 +1161,15 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	wbID, _ := ctx.Value(workBuddyRouteKey{}).(string)
+	var policy wbToolPolicy
 	if wbID != "" && !hasPayloadRules && !instructionsResult.Exists() {
-		doc = wbShortInstructions(doc, req.Payload)
+		policy = wbPolicy(req.Payload, doc, hasPayloadRules)
+		if policy.batch != nil && e.sessionStore().batchBackoff.blocked(wbID, time.Now()) {
+			policy.batch = nil
+		}
+		if policy.batch == nil && policy.plain {
+			doc = wbShortInstructions(doc, req.Payload)
+		}
 	}
 	if !cliproxyexecutor.DownstreamWebsocket(ctx) && (codexHTTPToWebsocketsEnabled(auth) || wbID != "") {
 		normalizeCodexHTTPOptionsDoc(doc, true)
@@ -1188,6 +1236,10 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if errSession != nil {
 		return nil, errSession
 	}
+	policy = policy.normalized(doc)
+	if policy.batch != nil {
+		wbLiteDefaults(doc)
+	}
 	helps.FinalizePayloadDoc(ctx, doc)
 	body = doc.Bytes()
 	if errMarker := helps.ValidateCodexSessionInstructionMarker(body, from); errMarker != nil {
@@ -1205,6 +1257,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	}
 
 	return &codexWebsocketPrepared{
+		wbPolicy:             policy,
 		from:                 from,
 		responseFormat:       responseFormat,
 		to:                   to,

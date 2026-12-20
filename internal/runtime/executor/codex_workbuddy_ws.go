@@ -85,6 +85,9 @@ func (e *CodexAutoExecutor) workBuddyRoute(ctx context.Context, auth *cliproxyau
 // All fields are protected by the owning session's reqMu. Never retain a
 // request context or a translated prompt in the idle session.
 type workBuddySocket struct {
+	outer       string
+	batch       bool
+	plain       bool
 	conn        *websocket.Conn
 	history     helps.WorkBuddyDelta
 	inlineTools bool
@@ -169,17 +172,40 @@ func (e *CodexWebsocketsExecutor) releaseWorkBuddy(sess *codexWebsocketSession, 
 	wb.timer = time.AfterFunc(wbWSIdle, func() { store.expireWorkBuddy(sess, epoch) })
 }
 
-func (w *workBuddySocket) wire(conn *websocket.Conn, body []byte) ([]byte, string, bool, helps.WorkBuddyTurn) {
+func (w *workBuddySocket) wire(conn *websocket.Conn, body []byte, policy wbToolPolicy) ([]byte, string, bool, helps.WorkBuddyTurn) {
 	reused := conn != nil && w.conn == conn
-	if !reused {
+	batch := policy.batch != nil
+	if !reused || w.batch != batch || w.plain != policy.plain {
 		w.history.Reset()
+		w.outer = ""
+		w.inlineTools = false
 		w.conn = conn
 	}
+	w.batch, w.plain = batch, policy.plain
 	if os.Getenv("CLIPROXY_WORKBUDDY_TRANSPORT") == "ws-full" {
 		w.history.Reset()
 	}
 	wire, mode, turn := w.history.PrepareTurn(body)
-	wire, w.inlineTools = wbToolFrame(wire, mode != "full", reused && w.inlineTools)
+	if batch {
+		framed, ok := wbBatchWire(wire, mode, w.outer)
+		if !ok && mode != "full" {
+			// A multimodal tool result cannot be JSON-packed without loss.
+			// Keep the original history and use the plain path for this turn.
+			w.history.Reset()
+			w.outer = ""
+			mode = "full"
+		}
+		if ok {
+			w.inlineTools = true
+			return framed, mode, reused, turn
+		}
+		w.batch = false
+		w.inlineTools = false
+		return body, "full", reused, turn
+	}
+	if policy.plain {
+		wire, w.inlineTools = wbToolFrame(wire, mode != "full", reused && w.inlineTools)
+	}
 	return wire, mode, reused, turn
 }
 

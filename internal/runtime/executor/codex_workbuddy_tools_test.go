@@ -20,19 +20,19 @@ func TestWorkBuddyInlineTools(t *testing.T) {
 	}
 	var w workBuddySocket
 	conn := &websocket.Conn{}
-	_, mode, reused, proof := w.wire(conn, body)
+	_, mode, reused, proof := w.wire(conn, body, wbToolPolicy{plain: true})
 	if mode != "full" || reused || !w.inlineTools {
 		t.Fatal("first frame")
 	}
 	done := []byte(`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"function_call","call_id":"k","name":"lookup","arguments":"{}"}]}}`)
 	w.history.CompleteTurn(proof, done)
 	follow := append(bytes.Clone(body[:len(body)-2]), []byte(`,{"type":"function_call","call_id":"k","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"k","output":"ok"}]}`)...)
-	wire, mode, reused, _ := w.wire(conn, follow)
+	wire, mode, reused, _ := w.wire(conn, follow, wbToolPolicy{plain: true})
 	if len(wire) > 512 || mode != "tool_delta" || !reused || ojson.GetBytes(wire, "input.#").Int() != 1 || ojson.GetBytes(wire, "previous_response_id").Str != "resp_1" || ojson.GetBytes(wire, "tools").Exists() || ojson.GetBytes(wire, "reasoning.effort").Str != "max" {
 		t.Fatal("non-minimal or invalid tool frame")
 	}
 	changed := bytes.Replace(follow, []byte("abcabc"), []byte("defdef"), 1)
-	wire, mode, _, _ = w.wire(conn, changed)
+	wire, mode, _, _ = w.wire(conn, changed, wbToolPolicy{plain: true})
 	if mode != "full" || ojson.GetBytes(wire, "input.0.tools").Raw != ojson.GetBytes(changed, "tools").Raw {
 		t.Fatal("tool mutation must resend declarations")
 	}

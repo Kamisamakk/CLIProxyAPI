@@ -2,6 +2,19 @@
 
 本分支 `codex/workbuddy-next` 合入了 [CLIProxyAPI v8.1.32](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.32)。需要保持原缓存键行为时，可选 [基于 v8.1.31 的连接复用版](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-h2)。两版都沿用 WorkBuddy 的 OpenAI Chat Completions 流式接口。
 
+## wb7 的批量工具协议
+
+在受支持的 GPT-6.3 Astra 流上，桥接按 [Codex 原生输入结构](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/tests/suite/responses_lite.rs) 组织工具和开发者消息。WorkBuddy 仍看到普通的 Chat 工具调用。无工具时沿用原来的文字流。
+
+1. 校验原始 Chat 函数、翻译结果、最终可用函数和并行策略。严格模式、命名空间、延迟加载、强制工具选择、外部引用、结构化输出、显式文本选项或自定义载荷规则不启用批次。工具配置不支持时，整组走兼容路径。
+2. 将普通函数的名称、说明和参数结构封装成输入开头的 `additional_tools`。模型只看到一个 `workbuddy_batch` 函数，可以一次返回 1 至 16 个独立调用。工具名称及 JSON 结构由桥接检查，工具参数的业务校验、授权与执行仍归 WorkBuddy。桥接不运行模型生成的代码。
+3. [Lite 的上游并行标志](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/client.rs#L1348) 为 false，所以上游每次生成一个批次。只有收到完整有效的终态后，桥接才按原调用顺序拆为多条独立的下游工具调用。任一项未声明、参数不是对象、出现重复键、整批重复动作或超过上限时整批拒绝。大批次可能增加看到第一项的等待时间。
+4. 按合成调用 ID 收集结果，校验后使用上游原始批次 ID 回传单条有序结果。无法确认历史时使用全量上下文。图片等不能无损合并为字符串的数据走完整请求。未确认送达的请求不自动重放。
+
+批次使用 `tool_choice=auto`、`reasoning.context=all_turns` 和 `text.verbosity=low`。简洁度影响表述长短，推理档位和服务层级不变。保留原系统文本，不复制 Codex 的内置系统指令、执行环境或工具权限。不额外请求模型预热。
+
+批次被上游明确拒绝或无法完整校验时，对该会话暂缓批次 10 分钟。只有确认未开始生成且上游明确拒绝声明时才在同轮回退，错误批次不直接重放。设置进程变量 `CLIPROXY_WORKBUDDY_TOOLS=repeat` 再启动可关闭批次及工具声明复用。日志中 `batch=true` 表示本轮启用该协议，`tool_ms` 等到批次校验完成才会记入。
+
 ## WebSocket 长连接与增量上下文
 
 WorkBuddy 仍发送完整的 Chat Completions 历史。桥接只为可验证的 WorkBuddy 对话保留上游 Responses WebSocket，最多 16 条连接，空闲 150 秒后回收。账号、授权、模型、代理、调用方和对话共同决定连接归属。每条连接只处理一个正在生成的回复。遇到并行分支或容量已满时，新请求走独立的 HTTP/2 流，不等待原分支输出。
@@ -13,9 +26,9 @@ WorkBuddy 仍发送完整的 Chat Completions 历史。桥接只为可验证的 
 | `tool_delta` | 上一条成功响应的 ID 和完整的一组新增工具结果，按调用 ID 对齐 |
 | `http` | HTTP 后备通道，发送完整历史 |
 
-续接记录只保留响应 ID、计数和摘要。桥接核对完整历史前缀、可见输出以及工具定义、模型、推理档等非输入参数。工具调用按原 ID 分发给客户端，支持交错参数片段和乱序返回。仅在所有调用都恰好返回一次时进行工具增量续接。工具权限、执行及副作用仍由 WorkBuddy 管理。
+续接记录只保留响应和批次关联 ID、计数和摘要。桥接核对完整历史前缀、可见输出以及工具定义、模型、推理档等非输入参数。普通路径按原 ID 分发，批次路径为每项派生独立 ID。仅在所有调用都恰好返回一次时进行工具增量续接。工具权限、执行及副作用仍由 WorkBuddy 管理。
 
-### 工具声明和输入开销
+### wb6 兼容路径的工具声明和输入开销
 
 在 `gpt-6.3-astra` 上，wb6 使用两条保守的适配规则。它们保留客户端的推理档位、并行选项和实际内容。
 
