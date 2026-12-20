@@ -1,5 +1,7 @@
 # WorkBuddy Rust 桥接 1.0.0
 
+[性能与稳定性对比报告](BENCHMARKS_CN.md) · [同账号逐次数据](bench/results/tool-return.csv) · [服务端计时明细](bench/results/upstream-timing.csv)
+
 首个正式版本，默认只监听 `127.0.0.1:8318`。本程序直接连接 Codex，日常运行无需同时启动 Go 服务。[Go 稳定版](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next) 保留作兼容和回退。以下构建命令在 `workbuddy-rs` 目录执行。
 
 ## 快速启动

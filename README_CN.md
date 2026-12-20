@@ -1,6 +1,6 @@
 # WorkBuddy Rust Bridge
 
-**1.0.0** · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [安装和使用](workbuddy-rs/README_CN.md) · [Go wb8](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next)
+**1.0.0** · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [安装和使用](workbuddy-rs/README_CN.md) · [性能与稳定性对比报告](workbuddy-rs/BENCHMARKS_CN.md) · [Go wb8](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next)
 
 WorkBuddy 使用本机 Chat Completions 接口连接 Codex。Rust 服务按对话和子代理隔离连接，验证父响应后增量回传工具结果，在交付前写入防重记录。
 
@@ -9,6 +9,21 @@ WorkBuddy 使用本机 Chat Completions 接口连接 Codex。Rust 服务按对�
 3. 将 WorkBuddy 的 GPT 接口设为 `http://127.0.0.1:8318/v1/chat/completions`，使用本地客户端密钥。
 
 固定使用默认服务档位，登录到期需用原认证工具手动续期。[Rust 源码](workbuddy-rs/)与[测试脚本](workbuddy-rs/bench/)位于专用目录。仓库根目录保留上游 Go 源码。
+
+## 同账号性能对比
+
+GPT-6.3 Astra · `max` 推理 · `default` 服务档位。每端完成 6 组双工具任务，时间取中位数。对照使用的 Rust 0.5.0 与正式版 1.0.0 源码一致。
+
+| 指标 | Rust 0.4.0 | Rust 0.5.0 | Codex CLI 0.177.4 |
+|---|---:|---:|---:|
+| 回传结果到正文首字 | 5.13 s | 2.04 s | 2.05 s |
+| 最后一个工具调用到回答完成 | 5.24 s | 2.19 s | 2.13 s |
+| 双工具任务全程 | 8.42 s | 4.95 s | 5.45 s |
+| 正确任务 | 6/6 | 6/6 | 6/6 |
+
+逐组比较全程时间，Rust 0.5.0 与原生各有 3 组更快。JSON 重新排版的 3 组中，新版均保留了父响应，第二帧从 54,071 字节降至 923 字节。
+
+[完整报告、早期 Go 对照与压测结果](workbuddy-rs/BENCHMARKS_CN.md) · [逐次数据](workbuddy-rs/bench/results/tool-return.csv)
 
 <details>
 <summary>上游 CLIProxyAPI 说明</summary>

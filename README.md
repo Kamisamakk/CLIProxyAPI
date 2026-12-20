@@ -1,6 +1,6 @@
 # WorkBuddy Rust Bridge
 
-**1.0.0** · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文安装说明](workbuddy-rs/README_CN.md) · [Go wb8](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next)
+**1.0.0** · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文安装说明](workbuddy-rs/README_CN.md) · [Benchmarks · 对比报告](workbuddy-rs/BENCHMARKS_CN.md) · [Go wb8](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next)
 
 A loopback Chat Completions bridge for WorkBuddy and Codex. The Rust service keeps a WebSocket per active conversation and agent, verifies the parent before sending an incremental request, and records tool handoffs before delivery.
 
@@ -9,6 +9,21 @@ A loopback Chat Completions bridge for WorkBuddy and Codex. The Rust service kee
 3. Set the WorkBuddy GPT endpoint to `http://127.0.0.1:8318/v1/chat/completions` and use your local client key.
 
 Requests use the default service tier. Renew expired credentials with the original login tool. The [Rust source](workbuddy-rs/) and [test fixtures](workbuddy-rs/bench/) are maintained separately from the upstream Go source.
+
+## Benchmarks
+
+Six matched two-tool tasks per client, using GPT-6.3 Astra with `max` reasoning and the `default` tier. Times are medians. Rust 0.5.0 and release 1.0.0 share the same Rust source.
+
+| Metric | Rust 0.4.0 | Rust 0.5.0 | Codex CLI 0.177.4 |
+|---|---:|---:|---:|
+| Result handoff to first text | 5.13 s | 2.04 s | 2.05 s |
+| Last tool call to completion | 5.24 s | 2.19 s | 2.13 s |
+| Total task time | 8.42 s | 4.95 s | 5.45 s |
+| Correct tasks | 6/6 | 6/6 | 6/6 |
+
+Rust 0.5.0 and Codex each finished first in three head-to-head comparisons. In all three tests with reformatted JSON, Rust 0.5.0 preserved the parent response and sent 923 bytes instead of 54,071 bytes.
+
+[Full report in Chinese, including the earlier Go comparison](workbuddy-rs/BENCHMARKS_CN.md) · [Per-run results](workbuddy-rs/bench/results/tool-return.csv)
 
 <details>
 <summary>Original CLIProxyAPI documentation</summary>
