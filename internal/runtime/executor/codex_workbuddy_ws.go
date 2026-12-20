@@ -85,15 +85,16 @@ func (e *CodexAutoExecutor) workBuddyRoute(ctx context.Context, auth *cliproxyau
 // All fields are protected by the owning session's reqMu. Never retain a
 // request context or a translated prompt in the idle session.
 type workBuddySocket struct {
-	outer       string
-	batch       bool
-	plain       bool
-	conn        *websocket.Conn
-	history     helps.WorkBuddyDelta
-	inlineTools bool
-	timer       *time.Timer
-	epoch       uint64
-	completed   bool
+	lastResponse string
+	outer        string
+	batch        bool
+	plain        bool
+	conn         *websocket.Conn
+	history      helps.WorkBuddyDelta
+	inlineTools  bool
+	timer        *time.Timer
+	epoch        uint64
+	completed    bool
 }
 
 // The owner runs a single turn. Concurrent branches bypass the socket and

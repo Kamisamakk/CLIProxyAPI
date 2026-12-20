@@ -835,6 +835,13 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 
 	bootstrapEligible := func(err error) bool {
+		// An interceptor may have dropped the first payload after submission.
+		// A lost WebSocket turn is a 502, but only an explicit NotSent can
+		// safely enter the normal bootstrap retry policy.
+		var turn *coreexecutor.UpstreamWebsocketTurnError
+		if errors.As(err, &turn) && turn != nil && !turn.NotSent {
+			return false
+		}
 		if coreauth.IsContinuityTerminatedError(err) ||
 			coreauth.IsRequestStopError(err) ||
 			coreauth.IsTOSViolationError(err) ||

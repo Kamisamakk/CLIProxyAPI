@@ -243,6 +243,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	var wbTurn helps.WorkBuddyTurn
 	wbInline := false
 	var wbAllowed map[string]bool
+	var wbGuard *wbFrameGuard
 	if wb != nil {
 		framing := time.Now()
 		wbStats.setup = framing.Sub(dialStarted)
@@ -254,6 +255,13 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		wbTurn, wbInline = proof, wb.inlineTools
 		wbStats.inlineTools = wbInline
 		wbIncremental = mode == "delta" || mode == "tool_delta"
+		wbGuard = &wbFrameGuard{}
+		if reused {
+			wbGuard.events.PreviousResponseID = wb.lastResponse
+			if wbIncremental {
+				wbGuard.parent = wb.lastResponse
+			}
+		}
 		wsReqBody = frameCodexWebsocketRequestBody(wire)
 		wsReqLog.Body = prepared.sessionInstructions.LogBody(wsReqBody)
 		helps.RecordAPIWebsocketRequest(ctx, e.cfg, wsReqLog)
@@ -498,6 +506,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			if msgType != websocket.TextMessage {
 				if msgType == websocket.BinaryMessage {
 					errBinary := fmt.Errorf("codex websockets executor: unexpected binary message")
+					if wb != nil {
+						errBinary = workBuddyTransportError(errBinary)
+					}
 					if sess != nil {
 						e.invalidateUpstreamConn(sess, conn, "unexpected_binary", errBinary)
 						sess.clearActive(conn, readCh)
@@ -526,13 +537,20 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				continue
 			}
+			if issue := wbGuard.observe(payload); issue != nil {
+				helps.RecordAPIWebsocketError(ctx, e.cfg, "sequence", issue)
+				reporter.PublishFailure(ctx, issue)
+				sess.clearActive(conn, readCh)
+				unlockStreamSession()
+				return nil, issue
+			}
 			wbStats.observe(payload)
 			observeCodexTokenEvent(reporter, payload)
 			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
 			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
 
-			if (wbIncremental || wbInline) && !sawOutputDelta && len(bufferedChunks) == 0 && len(outputItemsByIndex) == 0 && len(outputItemsFallback) == 0 &&
+			if (wbIncremental || wbInline) && !wbGuard.generated && !sawOutputDelta && len(bufferedChunks) == 0 && len(outputItemsByIndex) == 0 && len(outputItemsFallback) == 0 &&
 				((wbIncremental && wbMissingResponse(payload)) || (wbInline && wbToolsUnsupported(payload)) || (wbAllowed != nil && wbBatchRejected(payload))) {
 				if wbAllowed != nil && !wbMissingResponse(payload) {
 					e.sessionStore().batchBackoff.disable(wbID, time.Now())
@@ -875,6 +893,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			if msgType != websocket.TextMessage {
 				if msgType == websocket.BinaryMessage {
 					unexpectedErr := fmt.Errorf("codex websockets executor: unexpected binary message")
+					if wb != nil {
+						unexpectedErr = workBuddyTransportError(unexpectedErr)
+					}
 					terminateReason = "unexpected_binary"
 					terminateErr = unexpectedErr
 					helps.RecordAPIWebsocketError(ctx, e.cfg, "unexpected_binary", unexpectedErr)
@@ -891,6 +912,14 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			payload = bytes.TrimSpace(payload)
 			if len(payload) == 0 {
 				continue
+			}
+			if issue := wbGuard.observe(payload); issue != nil {
+				terminateReason = "sequence_error"
+				terminateErr = issue
+				helps.RecordAPIWebsocketError(ctx, e.cfg, "sequence", issue)
+				reporter.PublishFailure(ctx, issue)
+				_ = send(cliproxyexecutor.StreamChunk{Err: issue})
+				return
 			}
 			wbStats.observe(payload)
 			observeCodexTokenEvent(reporter, payload)

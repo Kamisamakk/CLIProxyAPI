@@ -240,7 +240,10 @@ func (w *workBuddySocket) recordTurn(proof helps.WorkBuddyTurn, terminal []byte,
 		}
 	}
 	w.history.CompleteTurn(proof, verified)
-	w.completed = true
+	w.lastResponse = strings.Clone(ojson.GetBytesNoCopy(terminal, "response.id").Str)
+	// A terminal without an identity can still deliver text. It cannot safely
+	// anchor a subsequent request on this socket.
+	w.completed = w.lastResponse != ""
 	return frames, true
 }
 
