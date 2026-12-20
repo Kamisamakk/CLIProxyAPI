@@ -1,5 +1,7 @@
 # CLI Proxy API
 
+**WorkBuddy Rust branch.** The standalone [Rust bridge](workbuddy-rs/README_CN.md) listens on loopback port 8318. The [Go stable branch](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next) remains separate.
+
 English | [中文](README_CN.md) | [日本語](README_JA.md)
 
 [WorkBuddy transport, conversation caching and tests (中文)](WORKBUDDY_CN.md)

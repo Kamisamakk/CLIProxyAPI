@@ -1,0 +1,1035 @@
+//! WorkBuddy Chat to Codex Responses framing. A History belongs to exactly one
+//! live connection, caller and account. The owner resets it on any socket loss.
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
+
+type Fingerprint = [u8; 32];
+type Result<T> = std::result::Result<T, String>;
+const BATCH: &str = "workbuddy_batch";
+const BATCH_LIMIT: usize = 16;
+const MAX_CALLS: usize = 64;
+const BATCH_DESCRIPTION: &str = "Call the given client tools. Group independent calls in one batch; order is preserved. Use one call when a later operation needs its result.";
+
+#[derive(Default)]
+pub struct History {
+    previous: Option<Anchor>,
+}
+
+struct Anchor {
+    response_id: String,
+    outer_id: Option<String>,
+    request: Proof,
+    assistant: Fingerprint,
+    calls: Vec<Fingerprint>,
+}
+
+struct Proof {
+    options: Fingerprint,
+    prefix: Fingerprint,
+    count: usize,
+    batch: bool,
+}
+
+pub struct Plan {
+    pub wire: Value,
+    pub mode: &'static str,
+    pub batch: bool,
+    pub allowed: HashSet<String>,
+    serial: bool,
+    proof: Proof,
+    historical_ids: HashSet<Fingerprint>,
+}
+
+impl Plan {
+    /// Check delivery, not just whether the next turn can reuse the socket.
+    /// A conflict must be rejected even on stateless or HTTP-only turns.
+    pub fn validate_delivery(&self, assistant: &Value, outer: Option<&str>) -> bool {
+        let calls = assistant["tool_calls"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        if calls.len() > MAX_CALLS
+            || (self.serial && calls.len() > 1)
+            || outer.is_some() != (self.batch && !calls.is_empty())
+            || outer.is_some_and(|id| !identifier(id) || self.historical_ids.contains(&key(id)))
+        {
+            return false;
+        }
+        let mut unique = HashSet::new();
+        calls.iter().all(|c| {
+            let Some(id) = c["id"].as_str() else {
+                return false;
+            };
+            identifier(id)
+                && unique.insert(id)
+                && !self.historical_ids.contains(&key(id))
+                && c["function"]["name"]
+                    .as_str()
+                    .is_some_and(|n| self.allowed.contains(n))
+        })
+    }
+}
+
+// Length-delimited message boundaries are not needed: NUL cannot occur as
+// a literal byte inside JSON. Stream values to SHA-256 without copying images.
+#[derive(Default)]
+struct HashWriter(Sha256);
+impl Write for HashWriter {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl HashWriter {
+    fn add(&mut self, value: &Value) -> Result<()> {
+        serde_json::to_writer(&mut *self, value).map_err(|_| "invalid JSON value")?;
+        self.0.update([0]);
+        Ok(())
+    }
+    fn digest(&self) -> Fingerprint {
+        self.0.clone().finalize().into()
+    }
+}
+
+fn fingerprint(value: &Value) -> Result<Fingerprint> {
+    let mut h = HashWriter::default();
+    h.add(value)?;
+    Ok(h.digest())
+}
+fn key(id: &str) -> Fingerprint {
+    Sha256::digest(id.as_bytes()).into()
+}
+fn identifier(value: &str) -> bool {
+    (1..=256).contains(&value.len()) && value.bytes().all(|c| c.is_ascii_graphic())
+}
+fn function_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+fn only(v: &Value, allowed: &[&str]) -> bool {
+    v.as_object()
+        .is_some_and(|obj| obj.keys().all(|k| allowed.contains(&k.as_str())))
+}
+fn string<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
+    v.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing or invalid string field".into())
+}
+
+impl History {
+    pub fn prepare(&self, request: &Value, cache_key: &str) -> Result<Plan> {
+        let messages = request["messages"]
+            .as_array()
+            .filter(|m| !m.is_empty())
+            .ok_or("missing Chat messages")?;
+        let mut wire = request_options(request, cache_key)?;
+        let tools = Tools::parse(request)?;
+        let mut hash = HashWriter::default();
+        let mut previous_prefix = None;
+        let mut historical_ids = HashSet::new();
+        for (i, msg) in messages.iter().enumerate() {
+            hash.add(msg)?;
+            if self
+                .previous
+                .as_ref()
+                .is_some_and(|p| p.request.count == i + 1)
+            {
+                previous_prefix = Some(hash.digest());
+            }
+            if let Some(calls) = msg["tool_calls"].as_array() {
+                for call in calls {
+                    if !historical_ids.insert(key(string(call, "id")?)) {
+                        return Err("duplicate historical tool call ID".into());
+                    }
+                }
+            }
+        }
+        let mut options = HashWriter::default();
+        for (name, value) in request.as_object().ok_or("invalid Chat request")? {
+            if name != "messages" {
+                options.add(&Value::String(name.clone()))?;
+                options.add(value)?;
+            }
+        }
+        options.add(&wire["prompt_cache_key"])?;
+        let mut proof = Proof {
+            options: options.digest(),
+            prefix: hash.digest(),
+            count: messages.len(),
+            batch: tools.batch,
+        };
+
+        let mut mode = "full";
+        let mut input = Vec::new();
+        if let Some(prev) = &self.previous
+            && previous_prefix == Some(prev.request.prefix)
+            && prev.request.options == proof.options
+            && prev.request.batch == proof.batch
+            && messages.len() > prev.request.count + 1
+        {
+            let rest = &messages[prev.request.count..];
+            if rest[0]["role"] == "assistant"
+                && fingerprint(&assistant_items(&rest[0])?)? == prev.assistant
+            {
+                let tail = &rest[1..];
+                if prev.calls.is_empty() && tail.len() == 1 && tail[0]["role"] == "user" {
+                    input.push(message_item(&tail[0])?);
+                    mode = "delta";
+                } else if !prev.calls.is_empty() && tail.iter().all(|v| v["role"] == "tool") {
+                    let results = ordered_results(tail, &prev.calls)?;
+                    if let Some(outer) = &prev.outer_id {
+                        if results.iter().all(|v| v["output"].is_string()) {
+                            let values: Vec<_> = results.iter().map(|v| &v["output"]).collect();
+                            let encoded = serde_json::to_string(&values)
+                                .map_err(|_| "invalid batch output")?;
+                            input.push(json!({"type":"function_call_output","call_id":outer,"output":encoded}));
+                            mode = "tool_delta";
+                        } else {
+                            // A multimodal result cannot be losslessly packed as a string.
+                            proof.batch = false;
+                        }
+                    } else {
+                        input = results;
+                        mode = "tool_delta";
+                    }
+                }
+            }
+            if mode != "full" {
+                wire["previous_response_id"] = json!(prev.response_id);
+            }
+        }
+        // Match the stable Go bridge: only a small, ordinary tool set permits
+        // moving a short initial system message out of the input sequence.
+        let hoist = !tools.batch
+            && request["model"] == "gpt-6.3-astra"
+            && !tools.flat.is_empty()
+            && tools.choice.as_ref().is_none_or(|choice| choice == "auto")
+            && short_system(messages)
+            && serde_json::to_vec(&tools.flat).is_ok_and(|v| v.len() < 8 << 10);
+        if mode == "full" {
+            input = full_input(if hoist { &messages[1..] } else { messages })?;
+        }
+        if proof.batch {
+            if mode == "full" {
+                input.insert(0, batch_declaration(tools.flat));
+            }
+            wire["parallel_tool_calls"] = json!(false);
+            wire["tool_choice"] = json!("auto");
+            wire["reasoning"]["context"] = json!("all_turns");
+            wire["text"] = json!({"verbosity":"low"});
+            wire["client_metadata"] =
+                json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
+        } else {
+            wire["instructions"] = if hoist {
+                messages[0]["content"].clone()
+            } else {
+                json!("")
+            };
+            if !tools.flat.is_empty() {
+                wire["tools"] = Value::Array(tools.flat);
+            }
+            if let Some(choice) = tools.choice {
+                wire["tool_choice"] = choice;
+            }
+        }
+        wire["input"] = Value::Array(input);
+        Ok(Plan {
+            wire,
+            mode,
+            batch: proof.batch,
+            serial: request["parallel_tool_calls"] == false,
+            allowed: tools.allowed,
+            proof,
+            historical_ids,
+        })
+    }
+
+    // Only the visible Chat projection is eligible for a follow-up. Server
+    // commentary and private reasoning are not replayed as assistant text.
+    pub fn commit(
+        &mut self,
+        plan: Plan,
+        response_id: &str,
+        assistant: &Value,
+        outer_id: Option<&str>,
+    ) {
+        let previous = self.previous.take();
+        if !identifier(response_id)
+            || previous.is_some_and(|a| a.response_id == response_id)
+            || assistant["role"] != "assistant"
+        {
+            return;
+        }
+        let Ok(items) = assistant_items(assistant) else {
+            return;
+        };
+        let Ok(projection) = fingerprint(&items) else {
+            return;
+        };
+        let mut calls = Vec::new();
+        for item in items.as_array().into_iter().flatten() {
+            if item["type"] == "function_call" {
+                let Some(name) = item["name"].as_str() else {
+                    return;
+                };
+                let Some(id) = item["call_id"].as_str() else {
+                    return;
+                };
+                let digest = key(id);
+                if !plan.allowed.contains(name)
+                    || calls.contains(&digest)
+                    || plan.historical_ids.contains(&digest)
+                {
+                    return;
+                }
+                calls.push(digest);
+            }
+        }
+        if outer_id.is_some() != (plan.batch && !calls.is_empty())
+            || outer_id.is_some_and(|id| {
+                !identifier(id)
+                    || calls.len() > BATCH_LIMIT
+                    || calls.contains(&key(id))
+                    || plan.historical_ids.contains(&key(id))
+            })
+        {
+            return;
+        }
+        self.previous = Some(Anchor {
+            response_id: response_id.to_owned(),
+            outer_id: outer_id.map(str::to_owned),
+            request: plan.proof,
+            assistant: projection,
+            calls,
+        });
+    }
+}
+
+fn request_options(request: &Value, cache_key: &str) -> Result<Value> {
+    if !only(
+        request,
+        &[
+            "model",
+            "messages",
+            "tools",
+            "tool_choice",
+            "stream",
+            "stream_options",
+            "parallel_tool_calls",
+            "store",
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "reasoning_effort",
+            "service_tier",
+            "prompt_cache_key",
+            "n",
+        ],
+    ) {
+        return Err("unsupported WorkBuddy Chat option".into());
+    }
+    let model = string(request, "model")?;
+    if !model.starts_with("gpt-") || !identifier(model) {
+        return Err("unsupported GPT model".into());
+    }
+    if request.get("n").is_some_and(|v| v != 1) || request.get("store").is_some_and(|v| v != false)
+    {
+        return Err("multiple choices and stored responses are unsupported".into());
+    }
+    if request.get("stream").is_some_and(|v| !v.is_boolean())
+        || request.get("stream_options").is_some_and(|v| {
+            !only(v, &["include_usage"]) || v.get("include_usage").is_some_and(|a| !a.is_boolean())
+        })
+    {
+        return Err("unsupported stream options".into());
+    }
+    if request.get("service_tier").is_some_and(|v| v != "default") {
+        return Err("only default service tier is supported".into());
+    }
+    let effort = match request.get("reasoning_effort") {
+        None => "medium",
+        Some(v) => v.as_str().ok_or("invalid reasoning effort")?,
+    };
+    if !matches!(
+        effort,
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+    ) {
+        return Err("unsupported reasoning effort".into());
+    }
+    let key = match request.get("prompt_cache_key") {
+        Some(v) => v.as_str().ok_or("invalid prompt cache key")?,
+        None => cache_key,
+    };
+    if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+        return Err("invalid prompt cache key".into());
+    }
+    let parallel = request
+        .get("parallel_tool_calls")
+        .map_or(Some(true), Value::as_bool)
+        .ok_or("invalid parallel tool policy")?;
+    let mut out = json!({"type":"response.create","model":model,"stream":true,"store":false,"service_tier":"default",
+        "reasoning":{"effort":effort,"summary":"auto"},"include":["reasoning.encrypted_content"],
+        "prompt_cache_key":key});
+    if request["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        out["parallel_tool_calls"] = json!(parallel);
+    }
+    for k in ["max_completion_tokens", "max_tokens", "max_output_tokens"] {
+        if let Some(value) = request.get(k) {
+            let tokens = value
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("invalid completion token limit")?;
+            if out
+                .get("max_output_tokens")
+                .is_some_and(|old| old != tokens)
+            {
+                return Err("conflicting token limits".into());
+            }
+            out["max_output_tokens"] = json!(tokens);
+        }
+    }
+    Ok(out)
+}
+
+fn short_system(messages: &[Value]) -> bool {
+    messages.len() > 1
+        && messages[0]["role"] == "system"
+        && messages[0]["content"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096)
+        && only(&messages[0], &["role", "content"])
+        && !messages[1..]
+            .iter()
+            .any(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+}
+
+fn content_parts(value: &Value, role: &str) -> Result<Vec<Value>> {
+    let kind = if role == "assistant" {
+        "output_text"
+    } else {
+        "input_text"
+    };
+    if let Some(text) = value.as_str() {
+        return Ok(vec![json!({"type":kind,"text":text})]);
+    }
+    let mut parts = Vec::new();
+    for part in value.as_array().ok_or("invalid message content")? {
+        match string(part, "type")? {
+            "text" | "input_text" | "output_text" if only(part, &["type", "text"]) => {
+                parts.push(json!({"type":kind,"text":string(part,"text")?}));
+            }
+            "image_url"
+                if matches!(role, "user" | "tool") && only(part, &["type", "image_url"]) =>
+            {
+                let image = &part["image_url"];
+                if !only(image, &["url", "detail"]) {
+                    return Err("unsupported image parameters".into());
+                }
+                let url = string(image, "url")?;
+                if !url.starts_with("data:image/")
+                    && !url.starts_with("https://")
+                    && !url.starts_with("http://")
+                {
+                    return Err("unsupported image URL".into());
+                }
+                let mut item = json!({"type":"input_image","image_url":url});
+                if let Some(detail) = image.get("detail") {
+                    if !matches!(detail.as_str(), Some("high" | "low" | "auto" | "original")) {
+                        return Err("invalid image detail".into());
+                    }
+                    item["detail"] = detail.clone();
+                }
+                parts.push(item);
+            }
+            _ => return Err("unsupported content part".into()),
+        }
+    }
+    if parts.is_empty() {
+        return Err("empty content list".into());
+    }
+    Ok(parts)
+}
+
+fn message_item(m: &Value) -> Result<Value> {
+    if !only(m, &["role", "content"]) {
+        return Err("unsupported message field".into());
+    }
+    let role = match string(m, "role")? {
+        "system" | "developer" => "developer",
+        "user" => "user",
+        _ => return Err("unsupported role".into()),
+    };
+    Ok(json!({"type":"message","role":role,"content":content_parts(&m["content"],role)?}))
+}
+
+fn assistant_items(m: &Value) -> Result<Value> {
+    if !only(
+        m,
+        &[
+            "role",
+            "content",
+            "tool_calls",
+            "reasoning",
+            "reasoning_content",
+        ],
+    ) || m["role"] != "assistant"
+    {
+        return Err("unsupported assistant message".into());
+    }
+    let mut result = Vec::new();
+    if !m["content"].is_null()
+        && m["content"] != ""
+        && !m["content"].as_array().is_some_and(Vec::is_empty)
+    {
+        result.push(json!({"type":"message","role":"assistant","content":content_parts(&m["content"],"assistant")?}));
+    }
+    if !m["tool_calls"].is_null() {
+        let calls = m["tool_calls"]
+            .as_array()
+            .filter(|v| v.len() <= MAX_CALLS)
+            .ok_or("invalid tool calls")?;
+        for (index, c) in calls.iter().enumerate() {
+            if !only(c, &["id", "type", "function", "index"])
+                || c["type"] != "function"
+                || c.get("index")
+                    .is_some_and(|i| i.as_u64() != Some(index as u64))
+                || !only(&c["function"], &["name", "arguments"])
+            {
+                return Err("unsupported historical tool call".into());
+            }
+            let id = string(c, "id")?;
+            let name = string(&c["function"], "name")?;
+            let args = string(&c["function"], "arguments")?;
+            if !identifier(id)
+                || id.len() > 64
+                || !function_name(name)
+                || args.len() > 1 << 20
+                || !serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object())
+            {
+                return Err("invalid historical function call".into());
+            }
+            result.push(json!({"type":"function_call","name":name,"call_id":id,"arguments":args}));
+        }
+    }
+    if result.is_empty() {
+        return Err("empty assistant message".into());
+    }
+    Ok(Value::Array(result))
+}
+
+fn result_item(m: &Value) -> Result<Value> {
+    if m["role"] != "tool" || !only(m, &["role", "content", "tool_call_id"]) {
+        return Err("invalid tool result".into());
+    }
+    let id = string(m, "tool_call_id")?;
+    let output = if m["content"].is_string() {
+        m["content"].clone()
+    } else {
+        Value::Array(content_parts(&m["content"], "tool")?)
+    };
+    Ok(json!({"type":"function_call_output","call_id":id,"output":output}))
+}
+
+fn ordered_results(tail: &[Value], calls: &[Fingerprint]) -> Result<Vec<Value>> {
+    if tail.len() != calls.len() {
+        return Err("incomplete tool results".into());
+    }
+    let mut by_id = HashMap::new();
+    for m in tail {
+        let result = result_item(m)?;
+        if by_id
+            .insert(key(string(&result, "call_id")?), result)
+            .is_some()
+        {
+            return Err("duplicate tool result".into());
+        }
+    }
+    calls
+        .iter()
+        .map(|id| {
+            by_id
+                .remove(id)
+                .ok_or_else(|| "unknown tool result ID".into())
+        })
+        .collect()
+}
+
+fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
+    let mut pending = HashSet::new();
+    let mut input = Vec::with_capacity(messages.len());
+    for m in messages {
+        let role = string(m, "role")?;
+        if role != "tool" && !pending.is_empty() {
+            return Err("incomplete tool batch".into());
+        }
+        match role {
+            "assistant" => {
+                let Value::Array(items) = assistant_items(m)? else {
+                    return Err("invalid assistant history".into());
+                };
+                for item in items {
+                    if item["type"] == "function_call" {
+                        pending.insert(key(string(&item, "call_id")?));
+                    }
+                    input.push(item);
+                }
+            }
+            "tool" => {
+                if !pending.remove(&key(string(m, "tool_call_id")?)) {
+                    return Err("unexpected or duplicate tool result".into());
+                }
+                input.push(result_item(m)?);
+            }
+            _ => input.push(message_item(m)?),
+        }
+    }
+    if !pending.is_empty() {
+        return Err("missing tool result".into());
+    }
+    Ok(input)
+}
+
+struct Tools {
+    flat: Vec<Value>,
+    allowed: HashSet<String>,
+    choice: Option<Value>,
+    batch: bool,
+}
+
+impl Tools {
+    fn parse(req: &Value) -> Result<Self> {
+        let mut flat = Vec::new();
+        let mut allowed = HashSet::new();
+        let mut batch = req["model"] == "gpt-6.3-astra"
+            && req["parallel_tool_calls"] != false
+            && (req.get("tool_choice").is_none() || req["tool_choice"] == "auto");
+        if let Some(values) = req.get("tools") {
+            let list = values
+                .as_array()
+                .filter(|v| v.len() <= 128)
+                .ok_or("invalid function tool list")?;
+            let mut budget = 4096;
+            for tool in list {
+                let f = &tool["function"];
+                if tool["type"] != "function"
+                    || !only(tool, &["type", "function"])
+                    || !only(f, &["name", "description", "parameters", "strict"])
+                {
+                    return Err("unsupported tool declaration".into());
+                }
+                let name = string(f, "name")?;
+                if !function_name(name) || !allowed.insert(name.to_owned()) || name == BATCH {
+                    return Err("invalid, duplicate or reserved tool name".into());
+                }
+                let schema = &f["parameters"];
+                let strict = f
+                    .get("strict")
+                    .map_or(Some(false), Value::as_bool)
+                    .ok_or("invalid strict setting")?;
+                if schema["type"] != "object"
+                    || f.get("description").is_some_and(|d| !d.is_string())
+                {
+                    return Err("invalid function schema".into());
+                }
+                batch &= !strict && embeddable(schema, 0, &mut budget);
+                let mut definition = f.clone();
+                definition["type"] = json!("function");
+                definition["strict"] = json!(strict);
+                flat.push(definition);
+            }
+        }
+        batch &= !flat.is_empty();
+        let choice = match req.get("tool_choice") {
+            None => None,
+            Some(c) if c == "none" => {
+                allowed.clear();
+                Some(c.clone())
+            }
+            Some(c) if c == "auto" || (c == "required" && !allowed.is_empty()) => Some(c.clone()),
+            Some(c)
+                if c["type"] == "function"
+                    && only(c, &["type", "function"])
+                    && only(&c["function"], &["name"]) =>
+            {
+                let name = string(&c["function"], "name")?;
+                if !allowed.contains(name) {
+                    return Err("unknown forced tool".into());
+                }
+                allowed.retain(|n| n == name);
+                Some(json!({"type":"function","name":name}))
+            }
+            _ => return Err("unsupported tool choice".into()),
+        };
+        Ok(Self {
+            flat,
+            allowed,
+            choice,
+            batch,
+        })
+    }
+}
+
+// References and unrecognized applicators must retain their original schema root.
+fn embeddable(schema: &Value, depth: usize, budget: &mut usize) -> bool {
+    if depth > 12 || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let Some(fields) = schema.as_object() else {
+        return false;
+    };
+    fields.iter().all(|(name, v)| match name.as_str() {
+        "$schema" => {
+            depth == 0
+                && matches!(
+                    v.as_str().map(|x| x.trim_end_matches('#')),
+                    Some(
+                        "http://json-schema.org/draft-07/schema"
+                            | "https://json-schema.org/draft-07/schema"
+                            | "https://json-schema.org/draft/2019-09/schema"
+                            | "https://json-schema.org/draft/2020-12/schema"
+                    )
+                )
+        }
+        "properties" => v
+            .as_object()
+            .is_some_and(|p| p.values().all(|s| embeddable(s, depth + 1, budget))),
+        "additionalProperties" => v.is_boolean() || embeddable(v, depth + 1, budget),
+        "items" => embeddable(v, depth + 1, budget),
+        "anyOf" => v
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|s| embeddable(s, depth + 1, budget))),
+        "required" => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+        "enum" => v
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|e| !e.is_object() && !e.is_array())),
+        "type" => matches!(
+            v.as_str(),
+            Some("string" | "object" | "boolean" | "integer" | "number" | "array" | "null")
+        ),
+        "description" | "format" | "title" | "pattern" => v.is_string(),
+        "default" | "const" => !v.is_object() && !v.is_array(),
+        "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" => {
+            v.is_u64()
+        }
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" => {
+            v.is_number()
+        }
+        "uniqueItems" => v.is_boolean(),
+        _ => false,
+    })
+}
+
+fn batch_declaration(tools: Vec<Value>) -> Value {
+    let mut variants = Vec::with_capacity(tools.len());
+    for mut tool in tools {
+        let mut item = json!({"type":"object","properties":{"name":{"type":"string","enum":[tool["name"]]}},
+            "required":["name","arguments"],"additionalProperties":false});
+        item["description"] = tool
+            .get_mut("description")
+            .map(Value::take)
+            .unwrap_or_else(|| json!(""));
+        item["properties"]["arguments"] = tool["parameters"].take();
+        variants.push(item);
+    }
+    let mut declaration = json!({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":BATCH,
+        "description":BATCH_DESCRIPTION,"parameters":{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":BATCH_LIMIT}},
+        "required":["calls"],"additionalProperties":false}}]});
+    declaration["tools"][0]["parameters"]["properties"]["calls"]["items"] = if variants.len() == 1 {
+        variants.remove(0)
+    } else {
+        Value::Object(serde_json::Map::from_iter([(
+            "anyOf".to_owned(),
+            Value::Array(variants),
+        )]))
+    };
+    declaration
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> Value {
+        json!({
+            "model":"gpt-6.3-astra", "reasoning_effort":"max", "stream":true, "store":false,
+            "max_tokens":128000, "stream_options":{"include_usage":true},
+            "messages":[{"role":"system","content":"Rules"},{"role":"user","content":"Check"}]
+        })
+    }
+    fn tool(name: &str) -> Value {
+        json!({"type":"function","function":{"name":name,"description":"Look up a file","strict":false,
+            "parameters":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object",
+              "properties":{"path":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]}},
+              "required":["path"],"additionalProperties":false}}})
+    }
+    fn tools_request() -> Value {
+        let mut r = request();
+        r["tools"] = json!([tool("lookup"), tool("read")]);
+        r
+    }
+    fn call(id: &str, name: &str) -> Value {
+        json!({"id":id,"type":"function","function":{"name":name,"arguments":r#"{"path":"a"}"#}})
+    }
+    fn assistant() -> Value {
+        json!({"role":"assistant","content":null,"tool_calls":[call("call_a","lookup"),call("call_b","read")]})
+    }
+    fn add_results(r: &mut Value) {
+        let messages = r["messages"].as_array_mut().unwrap();
+        messages.push(assistant());
+        messages.push(json!({"role":"tool","tool_call_id":"call_b","content":"B"}));
+        messages.push(json!({"role":"tool","tool_call_id":"call_a","content":"A"}));
+    }
+    fn batch_session() -> (History, Value) {
+        let mut h = History::default();
+        let mut r = tools_request();
+        let plan = h.prepare(&r, "cache").unwrap();
+        h.commit(plan, "resp_first", &assistant(), Some("outer"));
+        add_results(&mut r);
+        (h, r)
+    }
+
+    #[test]
+    fn never_reissue_a_historical_call_or_expand_a_serial_turn() {
+        let mut r = tools_request();
+        let h = History::default();
+        let p = h.prepare(&r, "demo").unwrap();
+        assert_eq!(p.wire["service_tier"], "default");
+        assert!(p.validate_delivery(&assistant(), Some("outer")));
+        r["parallel_tool_calls"] = json!(false);
+        let serial = h.prepare(&r, "demo").unwrap();
+        assert!(!serial.validate_delivery(&assistant(), None));
+        add_results(&mut r);
+        r["parallel_tool_calls"] = json!(true);
+        let p = h.prepare(&r, "demo").unwrap();
+        assert!(!p.validate_delivery(&assistant(), Some("second")));
+        assert!(!p.validate_delivery(&assistant(), Some("call_a")));
+    }
+
+    #[test]
+    fn text_image_and_options() {
+        let mut h = History::default();
+        let mut r = request();
+        r["messages"][1]["content"] = json!([{"type":"text","text":"Look"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AQID","detail":"high"}}]);
+        let p = h.prepare(&r, "cache").unwrap();
+        assert!(!p.batch);
+        assert_eq!(p.mode, "full");
+        assert_eq!(p.wire["type"], "response.create");
+        assert_eq!(p.wire["reasoning"]["effort"], "max");
+        assert_eq!(p.wire["instructions"], "");
+        assert_eq!(p.wire["input"][0]["role"], "developer");
+        assert_eq!(p.wire["input"][0]["content"][0]["text"], "Rules");
+        assert!(p.wire.get("parallel_tool_calls").is_none());
+        assert_eq!(p.wire["input"][1]["content"][1]["type"], "input_image");
+        assert_eq!(p.wire["input"][1]["content"][1]["detail"], "high");
+        assert_eq!(p.wire["max_output_tokens"], 128000);
+        let a = json!({"role":"assistant","content":"Done"});
+        h.commit(p, "resp_1", &a, None);
+        let m = r["messages"].as_array_mut().unwrap();
+        m.push(json!({"role":"assistant","content":[{"type":"text","text":"Done"}],"reasoning":"not replayed"}));
+        m.push(json!({"role":"user","content":"more"}));
+        let next = h.prepare(&r, "cache").unwrap();
+        assert_eq!(next.mode, "delta");
+        assert_eq!(next.wire["previous_response_id"], "resp_1");
+        assert_eq!(next.wire["input"].as_array().unwrap().len(), 1);
+        assert_eq!(next.wire["input"][0]["content"][0]["text"], "more");
+        assert_eq!(h.prepare(&r, "other").unwrap().mode, "full");
+        r["messages"][2]["content"] = json!("changed");
+        assert_eq!(h.prepare(&r, "cache").unwrap().mode, "full");
+    }
+
+    #[test]
+    fn batch_frame_preserves_schemas_and_policy() {
+        let mut r = tools_request();
+        let h = History::default();
+        let p = h.prepare(&r, "cache").unwrap();
+        assert!(p.batch);
+        assert_eq!(p.allowed.len(), 2);
+        assert!(p.wire.get("tools").is_none());
+        assert!(p.wire.get("instructions").is_none());
+        assert_eq!(p.wire["parallel_tool_calls"], false);
+        assert_eq!(
+            p.wire["reasoning"],
+            json!({"effort":"max","summary":"auto","context":"all_turns"})
+        );
+        assert_eq!(p.wire["text"]["verbosity"], "low");
+        assert_eq!(p.wire["input"][0]["type"], "additional_tools");
+        assert_eq!(p.wire["input"][1]["role"], "developer");
+        let f = &p.wire["input"][0]["tools"][0];
+        assert_eq!(f["name"], BATCH);
+        let c = &f["parameters"]["properties"]["calls"];
+        assert_eq!(c["maxItems"], 16);
+        for i in 0..2 {
+            let props = &c["items"]["anyOf"][i]["properties"];
+            assert_eq!(props["arguments"], r["tools"][i]["function"]["parameters"]);
+            assert_eq!(props["name"]["enum"][0], r["tools"][i]["function"]["name"]);
+        }
+        r["tools"] = json!([tool("lookup")]);
+        let p = h.prepare(&r, "cache").unwrap();
+        let item = &p.wire["input"][0]["tools"][0]["parameters"]["properties"]["calls"]["items"];
+        assert_eq!(item["type"], "object");
+        assert!(item.get("anyOf").is_none());
+    }
+
+    #[test]
+    fn match_batch_and_continue_again() {
+        let (mut h, mut r) = batch_session();
+        let p = h.prepare(&r, "cache").unwrap();
+        assert_eq!(p.mode, "tool_delta");
+        assert_eq!(p.wire["previous_response_id"], "resp_first");
+        assert_eq!(
+            p.wire["input"],
+            json!([{"type":"function_call_output","call_id":"outer","output":r#"["A","B"]"#}])
+        );
+        let a = json!({"role":"assistant","content":"OK"});
+        h.commit(p, "resp_second", &a, None);
+        let m = r["messages"].as_array_mut().unwrap();
+        m.push(a);
+        m.push(json!({"role":"user","content":"next"}));
+        let p = h.prepare(&r, "cache").unwrap();
+        assert_eq!(p.mode, "delta");
+        assert_eq!(p.wire["previous_response_id"], "resp_second");
+        assert_eq!(p.wire["input"].as_array().unwrap().len(), 1);
+        r["messages"][3]["content"] = json!("changed");
+        assert_eq!(h.prepare(&r, "cache").unwrap().mode, "full");
+    }
+
+    #[test]
+    fn edited_history_never_chains() {
+        let (h, r) = batch_session();
+        for (path, value) in [
+            ("/messages/0/content", json!("changed")),
+            ("/messages/1/content", json!("different")),
+            ("/messages/2/tool_calls/0/function/name", json!("read")),
+            (
+                "/messages/2/tool_calls/0/function/arguments",
+                json!(r#"{"path":"b"}"#),
+            ),
+            ("/reasoning_effort", json!("high")),
+            ("/max_tokens", json!(2048)),
+            ("/tools/0/function/description", json!("changed")),
+        ] {
+            let mut edit = r.clone();
+            *edit.pointer_mut(path).unwrap() = value;
+            let p = h.prepare(&edit, "cache").unwrap();
+            assert_eq!(p.mode, "full");
+            assert!(p.wire.get("previous_response_id").is_none());
+        }
+        for value in ["unknown", "call_b"] {
+            let mut bad = r.clone();
+            bad["messages"][4]["tool_call_id"] = json!(value);
+            assert!(h.prepare(&bad, "cache").is_err());
+        }
+        let mut bad = r.clone();
+        bad["messages"].as_array_mut().unwrap().pop();
+        assert!(h.prepare(&bad, "cache").is_err());
+    }
+
+    #[test]
+    fn plain_tools_and_forced_choice() {
+        let mut h = History::default();
+        let mut r = tools_request();
+        r["tools"][0]["function"]["strict"] = json!(true);
+        let p = h.prepare(&r, "cache").unwrap();
+        assert!(!p.batch);
+        assert_eq!(p.wire["tools"][0]["strict"], true);
+        h.commit(p, "resp_1", &assistant(), None);
+        add_results(&mut r);
+        let next = h.prepare(&r, "cache").unwrap();
+        assert_eq!(next.mode, "tool_delta");
+        assert_eq!(next.wire["input"][0]["call_id"], "call_a");
+        assert_eq!(next.wire["input"][1]["call_id"], "call_b");
+        r["tool_choice"] = json!({"type":"function","function":{"name":"lookup"}});
+        let p = h.prepare(&r, "cache").unwrap();
+        assert!(!p.batch);
+        assert_eq!(p.allowed, HashSet::from(["lookup".to_owned()]));
+        assert_eq!(
+            p.wire["tool_choice"],
+            json!({"type":"function","name":"lookup"})
+        );
+        r["tool_choice"] = json!("none");
+        assert!(h.prepare(&r, "cache").unwrap().allowed.is_empty());
+        let mut r = tools_request();
+        r["parallel_tool_calls"] = json!(false);
+        assert!(!h.prepare(&r, "cache").unwrap().batch);
+        r["parallel_tool_calls"] = json!(true);
+        r["tools"][0]["function"]["parameters"]["properties"]["x"] = json!({"$ref":"#/x"});
+        assert!(!h.prepare(&r, "cache").unwrap().batch);
+    }
+
+    #[test]
+    fn reject_unsafe_and_unsupported_without_echoing() {
+        let h = History::default();
+        for (name, value) in [
+            ("service_tier", json!("priority")),
+            ("service_tier", json!("flex")),
+            (
+                "tool_choice",
+                json!({"type":"function","function":{"name":"secret-marker"}}),
+            ),
+            ("tools", json!([tool("read"), tool("read")])),
+            ("tools", json!([tool(BATCH)])),
+            ("tools", json!([{"type":"web_search"}])),
+            (
+                "messages",
+                json!([{"role":"tool","tool_call_id":"unknown","content":"secret-marker"}]),
+            ),
+            (
+                "messages",
+                json!([{"role":"user","content":[{"type":"audio"}]}]),
+            ),
+            ("reasoning_effort", json!("secret-marker")),
+        ] {
+            let mut r = tools_request();
+            r[name] = value;
+            let Err(err) = h.prepare(&r, "cache") else {
+                panic!("accepted unsupported variant")
+            };
+            assert!(!err.contains("secret-marker"));
+        }
+    }
+
+    #[test]
+    fn multimodal_results_use_unpacked_full_history() {
+        let (h, mut r) = batch_session();
+        r["messages"][3]["content"] =
+            json!([{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]);
+        let p = h.prepare(&r, "cache").unwrap();
+        assert_eq!(p.mode, "full");
+        assert!(!p.batch);
+        assert!(p.wire.get("previous_response_id").is_none());
+        assert_eq!(p.wire["input"][4]["output"][0]["type"], "input_image");
+    }
+
+    #[test]
+    fn plain_text_and_small_tool_system_placement() {
+        let h = History::default();
+        let mut r = request();
+        r["parallel_tool_calls"] = json!(true);
+        r["tools"] = json!([]);
+        let p = h.prepare(&r, "cache").unwrap();
+        assert_eq!(p.wire["input"][0]["role"], "developer");
+        assert_eq!(p.wire["input"][1]["role"], "user");
+        assert!(p.wire.get("parallel_tool_calls").is_none());
+        assert!(p.wire.get("tools").is_none());
+        r["tools"] = json!([tool("lookup")]);
+        r["parallel_tool_calls"] = json!(false);
+        let p = h.prepare(&r, "cache").unwrap();
+        assert_eq!(p.wire["instructions"], "Rules");
+        assert_eq!(p.wire["input"][0]["role"], "user");
+        assert_eq!(p.wire["parallel_tool_calls"], false);
+        r["tools"][0]["function"]["description"] = json!("x".repeat(8192));
+        let p = h.prepare(&r, "cache").unwrap();
+        assert_eq!(p.wire["input"][0]["role"], "developer");
+    }
+}

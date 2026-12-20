@@ -1,0 +1,537 @@
+"""Matched Windows benchmark for the Go and Rust Chat endpoints and native Codex.
+
+Use Python 3.10+ with WB_BENCH_KEY in the process environment. WB_BENCH_GO_KEY
+can override it for an isolated Go control instance. Output is JSONL
+on stdout. No key, PID, prompt, response text or exception body is printed.
+  python -B workbuddy-rs/bench/bench_three.py --go-pid 123 --rust-pid 456
+  python -B workbuddy-rs/bench/bench_three.py --self-test
+
+One native app-server serves all groups. Thread preparation is timed separately.
+Text uses a new conversation and a follow-up. The tool case uses a separate
+conversation with two deterministic, client-dispatched lookups. CPU is kernel
+plus user time. Memory peaks are sampled. Native totals cover the dedicated
+Windows job. Each bridge is measured by its supplied process handle only, so
+other clients concurrently using that service will affect its measurements.
+"""
+
+import argparse
+import contextlib
+import ctypes as ct
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "test"))
+import workbuddy_latency as latency
+import workbuddy_tools as tools
+
+emit = latency.emit
+clock = time.perf_counter
+CLIENTS = ("native", "go", "rust")
+CASES = ("text1", "text2", "tools")
+MIB = 1024 * 1024
+
+
+class Memory(ct.Structure):
+    _fields_ = [("cb", ct.c_uint32), ("faults", ct.c_uint32)] + [
+        (field, ct.c_size_t) for field in
+        ("peak", "working", "qpp", "qp", "qpnp", "qnp", "page", "page_peak", "private")
+    ]
+
+
+class Accounting(ct.Structure):
+    _fields_ = [(name, ct.c_int64) for name in ("user", "kernel", "period_user", "period_kernel")] + [
+        (name, ct.c_uint32) for name in ("faults", "total", "active", "terminated")
+    ]
+
+
+class Members(ct.Structure):
+    _fields_ = [("assigned", ct.c_uint32), ("count", ct.c_uint32), ("pids", ct.c_size_t * 512)]
+
+
+if os.name == "nt":
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    ptr, word, tick = ct.c_void_p, ct.c_uint32, ct.c_uint64
+
+    def bind(name, restype, *types):
+        fn = getattr(kernel, name)
+        fn.restype, fn.argtypes = restype, types
+        return fn
+
+    open_process = bind("OpenProcess", ptr, word, ct.c_int, word)
+    close_handle = bind("CloseHandle", ct.c_int, ptr)
+    get_times = bind("GetProcessTimes", ct.c_int, ptr, ptr, ptr, ptr, ptr)
+    get_memory = bind("K32GetProcessMemoryInfo", ct.c_int, ptr, ptr, word)
+    get_exit = bind("GetExitCodeProcess", ct.c_int, ptr, ptr)
+    create_job = bind("CreateJobObjectW", ptr, ptr, ct.c_wchar_p)
+    assign_job = bind("AssignProcessToJobObject", ct.c_int, ptr, ptr)
+    query_job = bind("QueryInformationJobObject", ct.c_int, ptr, ct.c_int, ptr, word, ptr)
+    in_job = bind("IsProcessInJob", ct.c_int, ptr, ptr, ptr)
+
+
+def checked(value):
+    if not value:
+        raise ct.WinError(ct.get_last_error())
+    return value
+
+
+def memory(handle):
+    data = Memory()
+    data.cb = ct.sizeof(data)
+    checked(get_memory(handle, ct.byref(data), data.cb))
+    return data.working, data.private
+
+
+class ProcessMeter:
+    def __init__(self, pid):
+        self.handle = checked(open_process(0x1010, False, pid))  # Query limited info and VM_READ.
+
+    def close(self):
+        close_handle(self.handle)
+
+    def sample(self):
+        status = word()
+        checked(get_exit(self.handle, ct.byref(status)))
+        if status.value != 259:  # STILL_ACTIVE
+            raise RuntimeError("target exited")
+        t = [tick() for _ in range(4)]
+        checked(get_times(self.handle, *(ct.byref(x) for x in t)))
+        return (t[2].value + t[3].value) / 10000, *memory(self.handle), 1, 0
+
+
+class JobMeter:
+    """The child alone joins this unnamed job, with no limits or kill semantics."""
+    def __init__(self, child):
+        self.handle = checked(create_job(None, None))
+        try:
+            checked(assign_job(self.handle, int(child._handle)))
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        close_handle(self.handle)
+
+    def sample(self):
+        acc, members = Accounting(), Members()
+        for info, cls in ((acc, 1), (members, 3)):
+            checked(query_job(self.handle, cls, ct.byref(info), ct.sizeof(info), None))
+        if not members.count:
+            raise RuntimeError("native process exited")
+        working = private = missed = 0
+        for pid in members.pids[:members.count]:
+            handle = open_process(0x1010, False, pid)
+            if not handle:
+                missed += 1
+                continue
+            try:
+                member = ct.c_int()
+                checked(in_job(handle, self.handle, ct.byref(member)))
+                if not member.value:
+                    missed += 1
+                    continue
+                w, p = memory(handle)
+                working += w
+                private += p
+            except OSError:
+                missed += 1  # A short-lived child may exit between enumeration and sampling.
+            finally:
+                close_handle(handle)
+        return (acc.user + acc.kernel) / 10000, working, private, members.count, missed
+
+
+class Window:
+    def __init__(self, meter, interval):
+        self.meter, self.interval = meter, interval
+        self.stop = threading.Event()
+        self.rows = []
+        self.errors = 0
+        self.metrics = {}
+
+    def capture(self):
+        try:
+            self.rows.append((clock(), *self.meter.sample()))
+        except Exception:
+            self.errors += 1
+
+    def poll(self):
+        while not self.stop.wait(self.interval):
+            self.capture()
+
+    def __enter__(self):
+        self.capture()
+        self.worker = threading.Thread(target=self.poll, daemon=True)
+        self.worker.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop.set()
+        self.worker.join()
+        self.capture()
+        self.metrics = {"samples": len(self.rows), "sampling_errors": self.errors}
+        if len(self.rows) < 2:
+            return
+        first, last = self.rows[0], self.rows[-1]
+        elapsed = (last[0] - first[0]) * 1000
+        cpu = last[1] - first[1]
+        self.metrics.update(window_ms=round(elapsed, 2), cpu_ms=round(cpu, 3),
+                            cpu_one_core_pct=round(100 * cpu / max(0.001, elapsed), 3),
+                            processes_peak=max(row[4] for row in self.rows),
+                            partial_memory_samples=sum(row[5] > 0 for row in self.rows))
+        for i, name in ((2, "working"), (3, "private")):
+            peak = max(row[i] for row in self.rows)
+            self.metrics[name + "_start_mib"] = round(first[i] / MIB, 3)
+            self.metrics[name + "_peak_mib"] = round(peak / MIB, 3)
+            self.metrics[name + "_increase_mib"] = round((peak - first[i]) / MIB, 3)
+
+
+class Native(tools.NativeTools):
+    tool_mode = False
+    meter = None
+
+    def rpc(self, method, params):
+        # Bind only our dedicated process, before sending initialize.
+        if method == "initialize":
+            self.meter = JobMeter(self.proc)
+        if method == "thread/start" and not self.tool_mode:
+            return latency.Native.rpc(self, method, params)
+        return super().rpc(method, params)
+
+    def __exit__(self, *args):
+        try:
+            super().__exit__(*args)
+        finally:
+            if self.meter:
+                self.meter.close()
+
+    def _event(self, deadline):
+        at, ev = super()._event(deadline)
+        p = ev.get("params") or {}
+        if self.tool_mode and getattr(self, "active", False) and p.get("threadId") == self.thread:
+            method = ev.get("method")
+            if method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta"):
+                self.timing.observe(at, p.get("delta"), method == "item/agentMessage/delta")
+        return at, ev
+
+    @contextlib.contextmanager
+    def session(self, messages, tool_mode):
+        self.tool_mode, self.thread, self.active = tool_mode, None, False
+        try:
+            yield self.prepare(messages)
+        finally:
+            self.active = False
+            if self.thread:
+                self.release()
+
+    def lookup(self, messages):
+        self.timing = ToolTiming()
+        return self.timing.complete(self.measure_tools(messages))
+
+
+class ToolTiming:
+    def __init__(self):
+        self.start = clock()
+        self.first = self.text = None
+
+    def observe(self, at, delta, text):
+        if not isinstance(delta, str) or not delta.strip():
+            return
+        elapsed = round((at - self.start) * 1000, 2)
+        if self.first is None:
+            self.first = elapsed
+        if text and self.text is None:
+            self.text = elapsed
+
+    def complete(self, result):
+        arrivals = (self.first, result["first_tool_ms"])
+        result["first_delta_ms"] = min((t for t in arrivals if t is not None), default=None)
+        result["first_text_ms"] = self.text
+        return result
+
+
+class ObservedStream:
+    def __init__(self, response, timing):
+        self.response, self.timing = response, timing
+        self.status = response.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.response.close()
+
+    def __iter__(self):
+        for line in self.response:
+            at = clock()
+            yield line
+            if self.timing.text is None and line.startswith(b"data:") and line[5:].strip().startswith(b"{"):
+                for choice in json.loads(line[5:]).get("choices", []):
+                    delta = choice.get("delta") or {}
+                    self.timing.observe(at, delta.get("reasoning_content"), False)
+                    self.timing.observe(at, delta.get("content"), True)
+
+
+class ObservedConnection:
+    def __init__(self, connection, timing):
+        self.connection, self.timing = connection, timing
+        self.request = connection.request
+
+    def getresponse(self):
+        return ObservedStream(self.connection.getresponse(), self.timing)
+
+
+class Chat(tools.ChatTools):
+    @contextlib.contextmanager
+    def session(self, messages, tool_mode):
+        try:
+            yield 0.0
+        except Exception:
+            self.conn.close()
+            raise
+
+    def lookup(self, messages):
+        original, timing = self.conn, ToolTiming()
+        self.conn = ObservedConnection(original, timing)
+        try:
+            return timing.complete(self.measure_tools(messages))
+        finally:
+            self.conn = original
+
+
+def safe_error(exc):
+    # Do not include raw transport exceptions, request fields or server output.
+    if isinstance(exc, latency.BenchmarkError):
+        code = re.fullmatch(r"bridge HTTP (\d{3})", str(exc))
+        if code:
+            return "http_" + code[1]
+        for marker in ("tier", "usage", "model", "timeout", "tool", "sandbox", "thread/start", "turn/start"):
+            if marker in str(exc):
+                return "benchmark_" + marker.replace("/", "_")
+        return "benchmark_error"
+    return type(exc).__name__
+
+
+def fingerprint(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def group_tasks(seed, group, rows):
+    history = latency.history_for(seed, group, rows)
+    text = []
+    for i in (1, 2):
+        expected = f"BENCH {i:04d} OK"
+        history.append({"role": "user", "content": f"Reply exactly with {expected}"})
+        text.append((f"text{i}", history.copy(), expected, fingerprint(history)))
+        history.append({"role": "assistant", "content": expected})
+    tool_history = latency.history_for(seed, group, rows)
+    tool_history[0]["content"] = tools.SYSTEM
+    digest = fingerprint([tool_history, tools.QUESTION, tools.TOOL, tools.DESCRIPTION, tools.SCHEMA])
+    return (text, [("tools", tool_history, None, digest)])
+
+
+def measure_group(client, meter, tasks, info, interval):
+    is_tool = tasks[0][0] == "tools"
+    initial = tasks[0][1] if is_tool else tasks[0][1][:-1]
+    conversation = str(uuid.uuid4())
+    attempts = []
+    try:
+        with client.session(initial, is_tool) as setup:
+            for case, messages, expected, digest in tasks:
+                row = dict(info, case=case, history_hash=digest, setup_ms=setup if case != "text2" else 0)
+                if attempts and not attempts[-1]["exact"]:
+                    row.update(status="skipped", exact=False, reason="prerequisite_failed")
+                else:
+                    window = Window(meter, interval)
+                    try:
+                        with window:
+                            if is_tool:
+                                result = client.lookup(messages)
+                            else:
+                                result = client.measure(messages, expected, conversation)
+                                result.update(calls=0, parallel=None, model_rounds=1)
+                        row.update(result)
+                        row["status"] = "ok" if result["exact"] else "incorrect"
+                    except Exception as exc:
+                        row.update(status="failed", exact=False, reason=safe_error(exc))
+                        if isinstance(client, Chat):
+                            client.conn.close()
+                    row["resources"] = window.metrics
+                attempts.append(row)
+                emit(event="sample", **row)
+    except Exception as exc:
+        if attempts:
+            emit(event="cleanup_error", **info, reason=safe_error(exc))
+        for case, _, _, digest in tasks[len(attempts):]:
+            row = dict(info, case=case, history_hash=digest, status="setup_failed",
+                       exact=False, reason=safe_error(exc))
+            attempts.append(row)
+            emit(event="sample", **row)
+    return attempts
+
+
+def summarize(rows):
+    for name in CLIENTS:
+        for case in CASES:
+            selected = [r for r in rows if r["client"] == name and r["case"] == case]
+            ok = [r for r in selected if r["exact"]]
+            stats = dict(samples=len(selected), correct=len(ok),
+                         failed=sum(r["status"] in ("failed", "setup_failed") for r in selected),
+                         skipped=sum(r["status"] == "skipped" for r in selected),
+                         incorrect=sum(r["status"] == "incorrect" for r in selected),
+                         correct_pct=round(100 * len(ok) / len(selected), 2))
+            if case == "tools":
+                stats["parallel_count"] = sum(r["parallel"] for r in ok)
+            fields = ("first_delta_ms", "first_text_ms", "first_tool_ms", "total_ms",
+                      "input_tokens", "cached_tokens", "output_tokens", "reasoning_tokens",
+                      "model_rounds", "calls")
+            for key in fields:
+                if ok and all(r.get(key) is not None for r in ok):
+                    values = [r[key] for r in ok]
+                    stats[key + "_median"] = round(statistics.median(values), 3)
+                    if key.endswith("_tokens"):
+                        stats[key + "_sum"] = sum(values)
+            for key in ("cpu_ms", "cpu_one_core_pct", "working_peak_mib", "private_peak_mib",
+                        "working_increase_mib", "private_increase_mib"):
+                if ok and all(key in r["resources"] for r in ok):
+                    values = [r["resources"][key] for r in ok]
+                    stats[key + "_median"] = round(statistics.median(values), 3)
+                    if key.endswith("_peak_mib"):
+                        stats[key + "_max"] = max(values)
+            emit(event="summary", client=name, case=case, **stats)
+
+
+def benchmark(clients, meters, args):
+    interval = args.sample_ms / 1000
+    for name in CLIENTS:
+        with Window(meters[name], interval) as idle:
+            time.sleep(args.idle_seconds)
+        emit(event="idle", client=name, resources=idle.metrics)
+    rows = []
+    for group in range(1, args.groups + 1):
+        for phase, tasks in enumerate(group_tasks(args.seed, group, args.rows)):
+            start = (group - 1 + phase) % 3
+            order = CLIENTS[start:] + CLIENTS[:start]
+            for position, name in enumerate(order, 1):
+                info = {"client": name, "group": group, "position": position}
+                emit(event="started", **info, case=tasks[0][0])
+                rows.extend(measure_group(clients[name], meters[name], tasks, info, interval))
+    summarize(rows)
+    return rows
+
+
+def self_test():
+    """Exercise scheduling, history checks, failures and local counters offline."""
+    import io
+
+    class Mock:
+        session = Chat.session
+
+        def measure(self, messages, expected, conversation):
+            return dict(first_delta_ms=1, first_text_ms=2, total_ms=3, exact=True)
+
+        def lookup(self, messages):
+            return dict(first_tool_ms=1, total_ms=3, calls=2, parallel=True,
+                        model_rounds=2, exact=True)
+
+        def sample(self):
+            return (clock() * 10, MIB, MIB * 2, 1, 0)
+
+    args = argparse.Namespace(groups=3, rows=2, seed=5, sample_ms=5, idle_seconds=0.01)
+    clients = {name: Mock() for name in CLIENTS}
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        data = benchmark(clients, clients, args)
+        bad = Mock()
+        bad.measure = lambda *args: (_ for _ in ()).throw(ValueError("redact-this"))
+        invalid = measure_group(bad, bad, group_tasks(5, 1, 0)[0], {}, 0.01)
+    assert "redact-this" not in output.getvalue()
+    assert [r["status"] for r in invalid] == ["failed", "skipped"]
+    assert len(data) == 27 and all(r["exact"] for r in data)
+    for case in CASES:
+        subset = [r for r in data if r["case"] == case]
+        for name in CLIENTS:
+            assert sorted(r["position"] for r in subset if r["client"] == name) == [1, 2, 3]
+        for group in range(1, 4):
+            assert len({r["history_hash"] for r in subset if r["group"] == group}) == 1
+    if os.name == "nt":
+        # Only this Python process and a disposable offline child are inspected.
+        with contextlib.closing(ProcessMeter(os.getpid())) as meter:
+            assert meter.sample()[1] > 0
+        command = [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.read()"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW) as child:
+            with contextlib.closing(JobMeter(child)) as job:
+                with Window(job, 0.01) as win:
+                    time.sleep(0.10)
+                # A hidden console helper can join the job on Windows.
+                assert win.metrics["working_peak_mib"] > 0 and win.metrics["processes_peak"] >= 1
+                assert win.metrics["private_peak_mib"] > 0 and not win.metrics["sampling_errors"]
+            child.stdin.close()
+    emit(event="self_test", status="ok", samples=len(data), windows_counters=os.name == "nt")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--go-pid", type=int)
+    parser.add_argument("--rust-pid", type=int)
+    parser.add_argument("--go-port", type=int, default=8317)
+    parser.add_argument("--rust-port", type=int, default=8318)
+    parser.add_argument("--groups", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=20261220)
+    parser.add_argument("--rows", type=int, default=1800)
+    parser.add_argument("--sample-ms", type=int, default=100)
+    parser.add_argument("--idle-seconds", type=float, default=1.0)
+    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    if os.name != "nt":
+        parser.error("this benchmark requires Windows")
+    pids = (args.go_pid, args.rust_pid)
+    ports = (args.go_port, args.rust_port)
+    if not all(p and 0 < p < 2**32 for p in pids) or pids[0] == pids[1]:
+        parser.error("two distinct positive process IDs are required")
+    if ports[0] == ports[1] or not all(0 < p <= 65535 for p in ports):
+        parser.error("two distinct loopback ports are required")
+    if min(args.groups, args.timeout) < 1 or args.rows < 0 or args.sample_ms < 10 or args.idle_seconds <= 0:
+        parser.error("invalid benchmark settings")
+    if not os.environ.get("WB_BENCH_KEY"):
+        parser.error("set WB_BENCH_KEY in the process environment")
+    latency.EFFORT = "max"
+    emit(event="config", model=latency.MODEL, effort=latency.EFFORT, tier=latency.TIER,
+         groups=args.groups, rows=args.rows, seed=args.seed, sample_ms=args.sample_ms,
+         idle_seconds=args.idle_seconds, scope="native job and supplied bridge processes")
+    with contextlib.ExitStack() as stack:
+        meters, clients = {}, {}
+        for name, pid, port in zip(("go", "rust"), pids, ports):
+            meters[name] = stack.enter_context(contextlib.closing(ProcessMeter(pid)))
+            meters[name].sample()
+            clients[name] = Chat(port, args.timeout)
+            if name == "go" and "WB_BENCH_GO_KEY" in os.environ:
+                clients[name].key = os.environ.pop("WB_BENCH_GO_KEY")
+            stack.callback(clients[name].conn.close)
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="three-client-probe-"))
+        clients["native"] = stack.enter_context(Native(directory, args.timeout))
+        meters["native"] = clients["native"].meter
+        rows = benchmark(clients, meters, args)
+    return int(any(not r["exact"] or r["resources"]["sampling_errors"] for r in rows))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        emit(event="error", reason=safe_error(exc), os_code=getattr(exc, "winerror", None))
+        sys.exit(1)

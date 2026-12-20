@@ -1,0 +1,7 @@
+/target/
+*.exe
+*.db
+*.redb
+.env
+*.log
+__pycache__/

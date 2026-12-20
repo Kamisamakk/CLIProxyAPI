@@ -1,5 +1,7 @@
 # CLI Proxy API
 
+本分支的 [WorkBuddy Rust 独立桥接](workbuddy-rs/README_CN.md) 位于 `workbuddy-rs`，默认使用本机 8318 端口。[Go 稳定版](https://github.com/Kamisamakk/CLIProxyAPI/tree/codex/workbuddy-next) 继续使用 8317。
+
 [English](README.md) | 中文 | [日本語](README_JA.md)
 
 [WorkBuddy 分支说明与验证方法](WORKBUDDY_CN.md)
