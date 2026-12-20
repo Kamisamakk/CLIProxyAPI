@@ -221,6 +221,9 @@ func codexPromptCacheID(ctx context.Context, from sdktranslator.Format, req clip
 		}
 	}
 	if isChat {
+		if sessionID := helps.CodexWorkBuddySessionUUID(ctx, req.Metadata, headers); sessionID != "" {
+			return sessionID, nil
+		}
 		if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
 			return uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api:codex:prompt-cache:"+apiKey)).String(), nil
 		}

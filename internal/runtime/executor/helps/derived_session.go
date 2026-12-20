@@ -3,10 +3,12 @@ package helps
 import (
 	"context"
 	"hash/fnv"
+	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -40,19 +42,58 @@ func ProviderSessionUUID(provider string, metadataSets ...map[string]any) string
 // CodexHeaderSessionUUID scopes explicit generic and OpenCode sessions to the caller.
 // The execution context reflects interceptor changes, including an explicit clear.
 func CodexHeaderSessionUUID(ctx context.Context, metadata map[string]any) string {
-	id := util.SessionIDFromContext(ctx)
-	if !util.HasExplicitSessionID(ctx) {
-		id = metadataString(metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
-	}
+	id := codexHeaderSessionID(ctx, metadata)
 	// Canonical metadata can also contain routing-only identities such as LCP matches.
 	if !strings.HasPrefix(id, "header:") && !strings.HasPrefix(id, "affinity:") {
 		return ""
 	}
+	return stableProviderSessionUUID("codex", "header-session", codexCallerScope(ctx, metadata)+"\x00"+id)
+}
+
+// CodexWorkBuddySessionUUID isolates WorkBuddy conversations before the caller-wide fallback.
+// Only accept a single conversation UUID confirmed by the effective session after interceptors.
+func CodexWorkBuddySessionUUID(ctx context.Context, metadata map[string]any, headers http.Header) string {
+	product := headers.Values("X-Client-Product")
+	if len(product) != 1 || product[0] != "WorkBuddy" || logging.GetEndpoint(ctx) != "POST /v1/chat/completions" {
+		return ""
+	}
+	values := headers.Values("X-Conversation-Id")
+	if len(values) != 1 {
+		return ""
+	}
+	raw := cliproxysession.NormalizeExplicitID(values[0])
+	if len(raw) != 36 {
+		return ""
+	}
+	conversation, err := uuid.Parse(raw)
+	if err != nil || conversation == uuid.Nil {
+		return ""
+	}
+	// Keep subagent identities separate even when they share the parent's conversation.
+	suffix, matched := strings.CutPrefix(codexHeaderSessionID(ctx, metadata), "conv:"+raw)
+	if !matched || (suffix != "" && !strings.HasPrefix(suffix, ":agent:")) {
+		return ""
+	}
+	caller := codexCallerScope(ctx, metadata)
+	if caller == "" {
+		return ""
+	}
+	return stableProviderSessionUUID("codex", "workbuddy-conversation", caller+"\x00"+conversation.String()+suffix)
+}
+
+func codexHeaderSessionID(ctx context.Context, metadata map[string]any) string {
+	if util.HasExplicitSessionID(ctx) {
+		return util.SessionIDFromContext(ctx)
+	}
+	return metadataString(metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
+}
+
+func codexCallerScope(ctx context.Context, metadata map[string]any) string {
 	caller := metadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	if caller == "" {
 		caller = cliproxysession.CallerScope(APIKeyFromContext(ctx))
 	}
-	return stableProviderSessionUUID("codex", "header-session", caller+"\x00"+id)
+	return caller
 }
 
 func stableProviderSessionUUID(provider string, kind string, identityValue string) string {

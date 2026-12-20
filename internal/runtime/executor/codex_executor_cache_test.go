@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -138,6 +139,129 @@ func TestCodexPromptCacheHeaderSessions(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCodexPromptCacheWorkBuddyConversation(t *testing.T) {
+	ctx := logging.WithEndpoint(t.Context(), "POST /v1/chat/completions")
+	cacheKey := func(caller, conversation, agent, turn string) string {
+		t.Helper()
+		headers := http.Header{
+			"X-Client-Product": {"WorkBuddy"}, "X-Conversation-Id": {conversation},
+			"X-Agent-Id": {agent}, "X-Conversation-Message-Id": {turn},
+		}
+		req, opts := session.Enrich(cliproxyexecutor.Request{
+			Model: "gpt-6.3-astra", Payload: []byte(`{"messages":[{"role":"user","content":"hello"}]}`),
+		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Headers: headers})
+		execCtx := helps.EnsureSessionContext(usage.WithAPIKey(ctx, caller), opts, req.Payload)
+		raw := []byte(`{"model":"gpt-6.3-astra","stream":true}`)
+		httpReq, body, err := (&CodexExecutor{}).cacheHelper(execCtx, opts.SourceFormat, "https://example.com/responses", req, raw, nil, headers)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := ojson.GetBytes(body, "prompt_cache_key").String()
+		if _, errParse := uuid.Parse(key); errParse != nil || key == conversation || httpReq.Header.Get("Session-Id") != key {
+			t.Fatal("expected an opaque, matching prompt cache and session UUID")
+		}
+		wsBody, wsHeaders, errWS := applyCodexPromptCacheHeadersWithContext(execCtx, opts.SourceFormat, req, raw, headers)
+		if errWS != nil || ojson.GetBytes(wsBody, "prompt_cache_key").String() != key || headerValueCaseInsensitive(wsHeaders, "session_id") != key {
+			t.Fatal("HTTP and converted WebSocket cache keys differ")
+		}
+		return key
+	}
+	const first = "d35f88b0-4314-4459-a07b-0f53cfcb540c"
+	const second = "24722016-675f-4a15-9067-a35181af4322"
+	key := cacheKey("caller-a", first, "", "turn-1")
+	if key != cacheKey("caller-a", first, "", "turn-2") {
+		t.Fatal("a new turn changed the conversation cache key")
+	}
+	if key == cacheKey("caller-a", second, "", "turn-1") ||
+		key == cacheKey("caller-b", first, "", "turn-1") ||
+		key == cacheKey("caller-a", first, "agent-b", "turn-1") {
+		t.Fatal("conversation, caller or subagent cache keys overlap")
+	}
+}
+
+func TestCodexPromptCacheWorkBuddyPrecedence(t *testing.T) {
+	const conversation = "d35f88b0-4314-4459-a07b-0f53cfcb540c"
+	ctx := logging.WithEndpoint(usage.WithAPIKey(t.Context(), "caller-a"), "POST /v1/chat/completions")
+	headers := http.Header{"X-Client-Product": {"WorkBuddy"}, "X-Conversation-Id": {conversation}}
+	req := cliproxyexecutor.Request{Metadata: map[string]any{cliproxyexecutor.CanonicalSessionIDMetadataKey: "conv:" + conversation}}
+	key := func(ctx context.Context, from sdktranslator.Format, h http.Header) string {
+		t.Helper()
+		got, err := codexPromptCacheID(ctx, from, req, nil, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	chat := sdktranslator.FormatOpenAI
+	fallback := key(ctx, chat, nil)
+	if fallback == "" || key(ctx, chat, headers) == fallback {
+		t.Fatal("valid conversation did not take precedence over caller fallback")
+	}
+	for _, invalid := range []http.Header{
+		{"X-Client-Product": {"Other"}, "X-Conversation-Id": {conversation}},
+		{"X-Client-Product": {"WorkBuddy"}, "X-Request-Id": {conversation}},
+		{"X-Client-Product": {"WorkBuddy"}, "X-Conversation-Id": {conversation, conversation}},
+		{"X-Client-Product": {"WorkBuddy"}, "X-Conversation-Id": {" "}},
+	} {
+		if key(ctx, chat, invalid) != fallback {
+			t.Fatal("ineligible headers changed the fallback")
+		}
+	}
+	for _, invalid := range []string{"", "conv:other", "lcp:route"} {
+		if key(util.WithSessionID(ctx, invalid), chat, headers) != fallback {
+			t.Fatal("cleared or replaced session identity ignored")
+		}
+	}
+	for _, invalid := range []string{"not-a-uuid", "00000000-0000-0000-0000-000000000000", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"} {
+		h := headers.Clone()
+		h.Set("X-Conversation-Id", invalid)
+		if key(util.WithSessionID(ctx, "conv:"+invalid), chat, h) != fallback {
+			t.Fatal("invalid conversation UUID changed the fallback")
+		}
+	}
+	if key(logging.WithEndpoint(t.Context(), "POST /v1/chat/completions"), chat, headers) != "" {
+		t.Fatal("unscoped caller unexpectedly got a conversation cache key")
+	}
+	if key(logging.WithEndpoint(ctx, "POST /v1/completions"), chat, headers) != fallback ||
+		key(ctx, sdktranslator.FormatOpenAIResponse, headers) != "" ||
+		key(ctx, sdktranslator.FormatClaude, headers) != "" {
+		t.Fatal("unexpected cache key outside Chat Completions")
+	}
+	generic := util.WithSessionID(ctx, "header:generic")
+	if key(generic, chat, headers) != helps.CodexHeaderSessionUUID(generic, req.Metadata) {
+		t.Fatal("generic header session lost precedence")
+	}
+	req.Metadata[cliproxyexecutor.ExecutionSessionMetadataKey] = "execution"
+	if key(ctx, chat, headers) != helps.ProviderSessionUUID("codex", req.Metadata) {
+		t.Fatal("execution session lost precedence")
+	}
+	req.Payload = []byte(`{"prompt_cache_key":"explicit"}`)
+	if key(ctx, chat, headers) != "explicit" {
+		t.Fatal("explicit cache key lost precedence")
+	}
+}
+
+func TestCodexPromptCacheWorkBuddyPayloadFilter(t *testing.T) {
+	headers := http.Header{"X-Client-Product": {"WorkBuddy"}, "X-Conversation-Id": {"d35f88b0-4314-4459-a07b-0f53cfcb540c"}}
+	ctx := logging.WithEndpoint(t.Context(), "POST /v1/chat/completions")
+	req, _ := session.Enrich(cliproxyexecutor.Request{}, cliproxyexecutor.Options{Headers: headers})
+	req.Metadata[cliproxyexecutor.CallerScopeMetadataKey] = session.CallerScope("caller-a")
+	calls := 0
+	ctx = helps.WithPayloadFinalizer(ctx, func(raw []byte) []byte {
+		calls++
+		doc := ojson.NewDoc(raw)
+		if doc.Get("prompt_cache_key").String() == "" {
+			t.Fatal("missing conversation key before finalization")
+		}
+		_ = doc.Delete("prompt_cache_key")
+		return doc.Bytes()
+	})
+	_, body, err := (&CodexExecutor{}).cacheHelper(ctx, sdktranslator.FormatOpenAI, "https://example.com/responses", req, []byte(`{"model":"gpt-6.3-astra"}`), nil, headers)
+	if err != nil || calls != 1 || ojson.GetBytes(body, "prompt_cache_key").Exists() {
+		t.Fatal("conversation cache key bypassed final payload filtering")
 	}
 }
 
