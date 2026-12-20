@@ -2,6 +2,8 @@
 
 English | [中文](README_CN.md) | [日本語](README_JA.md)
 
+[WorkBuddy transport, conversation caching and tests (中文)](WORKBUDDY_CN.md)
+
 > [!WARNING]
 > CLIProxyAPI plans to retire the built-in Management API endpoints under `/v0/management` on **January 1, 2027 at 00:00 UTC**. Please migrate calls to these endpoints to `/v8/management` before then. **Plugin-defined management endpoints and plugin resource paths are unaffected.**
 
