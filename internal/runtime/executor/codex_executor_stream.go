@@ -165,7 +165,13 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		AuthValue: authValue,
 	})
 
-	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
+	clientCtx := ctx
+	if !useSIWC && !codexAuthUsesAPIKey(auth) && from == sdktranslator.FormatOpenAI &&
+		helps.PayloadRequestPath(opts) == "/v1/chat/completions" &&
+		opts.Headers.Get("X-Client-Product") == "WorkBuddy" && strings.HasPrefix(baseModel, "gpt-") {
+		clientCtx = helps.WorkBuddyH2Context(ctx)
+	}
+	httpClient := helps.NewUtlsHTTPClient(clientCtx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
 	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
 	var bootstrapTimeout time.Duration
