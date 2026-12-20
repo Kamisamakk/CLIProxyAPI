@@ -250,6 +250,45 @@ func TestCodexPersistentWireEffort(t *testing.T) {
 	}
 }
 
+func TestCodexPersistentWorkMode(t *testing.T) {
+	const model = "gpt-6.3-astra(Persistent)"
+	if _, ok := thinking.ParseLevelSuffix("persistent"); ok || thinking.ParseSuffix(model).WorkMode() != thinking.WorkModePersistent {
+		t.Fatal("persistent must be an explicit work mode outside the effort scale")
+	}
+	body := []byte(`{"reasoning":{"effort":"high","context":"all_turns","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"max","other":true}}]}`)
+	info := registry.LookupStaticModelInfo("gpt-6.3-astra")
+	info.SupportConfigurationUpdate = true
+	out, err := thinking.ApplyThinkingWithModelInfo(body, body, model, "openai-response", "codex", "codex", info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{
+		"reasoning.effort": "disabled", "reasoning.context": "all_turns", "reasoning.summary": "auto",
+		"input.0.reasoning.effort": "low", "input.2.reasoning.effort": "disabled", "input.2.reasoning.other": "true",
+	} {
+		if got := ojson.GetBytes(out, path).String(); got != want {
+			t.Fatalf("%s = %q, want %q", path, got, want)
+		}
+	}
+	for _, tc := range []struct {
+		name, format, provider string
+		info                   *registry.ModelInfo
+	}{
+		{"missing capabilities", "codex", "codex", nil},
+		{"route overrides catalog", "codex", "codex", &registry.ModelInfo{ID: info.ID, Thinking: &registry.ThinkingSupport{Levels: []string{"high", "persistent"}}}},
+		{"unsupported model", "codex", "codex", registry.LookupStaticModelInfo("gpt-6.2-astra")},
+		{"compatible Responses target", "openai-response", "compat", info},
+		{"other provider", "claude", "claude", info},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errApply := thinking.ApplyThinkingWithModelInfo(body, body, model, "openai", tc.format, tc.provider, tc.info)
+			if e, ok := errApply.(*thinking.ThinkingError); !ok || e.StatusCode() != 400 {
+				t.Fatalf("want 400 for unsupported persistent mode, got %v", errApply)
+			}
+		})
+	}
+}
+
 func TestApplyConfigurationUpdateCrossProtocol(t *testing.T) {
 	const source = `{"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"ok"},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`
 	tests := []struct {

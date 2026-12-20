@@ -2,6 +2,9 @@
 package codex
 
 import (
+	"strconv"
+	"strings"
+
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -30,8 +33,11 @@ func (a *Applier) Apply(body []byte, config thinking.ThinkingConfig, modelInfo *
 	if len(body) == 0 || !ojson.ValidBytes(body) {
 		body = []byte("{}")
 	}
-	result, _ := ojson.SetBytes(body, "reasoning.effort", effort)
-	return result, nil
+	doc := ojson.NewDoc(body)
+	if errApply := applyCodexEffortDoc(doc, effort, config.WorkMode); errApply != nil {
+		return body, errApply
+	}
+	return doc.Bytes(), nil
 }
 
 // ApplyDoc applies thinking configuration onto doc in place.
@@ -43,11 +49,34 @@ func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, model
 	if !ok {
 		return nil
 	}
-	_ = doc.Set("reasoning.effort", effort)
-	return nil
+	return applyCodexEffortDoc(doc, effort, config.WorkMode)
+}
+
+func applyCodexEffortDoc(doc *ojson.Doc, effort string, mode thinking.WorkMode) error {
+	if mode == thinking.WorkModePersistent {
+		// The last effort update overrides the baseline on native Responses routes.
+		last := ""
+		doc.Get("input").ForEach(func(index, item ojson.Result) bool {
+			if item.Get("type").String() == "configuration_update" {
+				if value := item.Get("reasoning.effort"); value.Type == ojson.String && strings.TrimSpace(value.String()) != "" {
+					last = "input." + strconv.FormatInt(index.Int(), 10) + ".reasoning.effort"
+				}
+			}
+			return true
+		})
+		if last != "" {
+			if errSet := doc.Set(last, effort); errSet != nil {
+				return errSet
+			}
+		}
+	}
+	return doc.Set("reasoning.effort", effort)
 }
 
 func resolveCodexEffort(config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) (string, bool) {
+	if config.WorkMode == thinking.WorkModePersistent {
+		return thinking.CodexPersistentEffort, true
+	}
 	if thinking.IsUserDefinedModel(modelInfo) {
 		switch config.Mode {
 		case thinking.ModeLevel:

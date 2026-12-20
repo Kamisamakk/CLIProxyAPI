@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -133,6 +134,47 @@ func TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55(t *testin
 		if !ok || len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
 			t.Fatalf("embedded %s input_modalities = %#v, want [text image]", slug, model["input_modalities"])
 		}
+	}
+}
+
+func TestCodexClientPersistentTemplateRefresh(t *testing.T) {
+	original, _ := GetCodexClientModelsSnapshot()
+	t.Cleanup(func() {
+		if _, err := loadCodexClientModelsFromBytes(original, "restore"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	template, ok := CodexClientPersistentTemplate("GPT-6.3-ASTRA")
+	if !ok || template.Budget != 24*time.Hour || template.RefreshInterval != 12*time.Hour {
+		t.Fatalf("missing embedded persistent budget: %t, %s, %s", ok, template.Budget, template.RefreshInterval)
+	}
+	model := testCodexClientModel("new-model", 1)
+	budget := map[string]any{"instructions": "budget", "deadline_template": "Due {{ deadline }}", "budget_seconds": 60}
+	model["model_messages"] = map[string]any{"persistent_instructions": "work", "persistent_turn_budget": budget}
+	load := func() {
+		t.Helper()
+		if _, err := loadCodexClientModelsFromBytes(testCodexClientCatalog(t, model), "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load()
+	if _, ok = CodexClientPersistentTemplate("gpt-6.3-astra"); ok {
+		t.Fatal("stale template survived catalog refresh")
+	}
+	template, ok = CodexClientPersistentTemplate("new-model")
+	if !ok || template.Instructions != "work" || template.Budget != time.Minute || template.RefreshInterval != 0 {
+		t.Fatalf("unexpected template: %+v", template)
+	}
+	for key, value := range map[string]any{
+		"budget_seconds": 0, "refresh_interval_seconds": -1, "instructions": " ", "deadline_template": "missing placeholder",
+	} {
+		old := budget[key]
+		budget[key] = value
+		load()
+		if _, ok = CodexClientPersistentTemplate("new-model"); ok {
+			t.Errorf("invalid %s accepted", key)
+		}
+		budget[key] = old
 	}
 }
 

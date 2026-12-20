@@ -61,6 +61,14 @@ const (
 	LevelMax ThinkingLevel = "max"
 )
 
+// WorkMode selects model behavior independently of ranked effort and token budgets.
+type WorkMode string
+
+const WorkModePersistent WorkMode = "persistent"
+
+// CodexPersistentEffort is the Codex wire value for Persistent mode.
+const CodexPersistentEffort = "disabled"
+
 // ThinkingConfig represents a unified thinking configuration.
 //
 // This struct is used to pass thinking configuration information between components.
@@ -70,6 +78,8 @@ const (
 //   - ModeBudget: Budget is a positive integer, Level is ignored
 //   - ModeLevel: Budget is ignored, Level is a valid level
 type ThinkingConfig struct {
+	// WorkMode takes precedence over effort when explicitly selected.
+	WorkMode WorkMode
 	// Mode specifies the configuration mode
 	Mode ThinkingMode
 	// Budget is the thinking budget (token count), only effective when Mode is ModeBudget.

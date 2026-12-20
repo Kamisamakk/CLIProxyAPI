@@ -114,6 +114,14 @@ func (s *codexSessionInstructionStore) load(ctx context.Context, key, candidate 
 }
 
 func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	scope := codexSessionScope(req, opts, false)
+	if scope == "" {
+		return ""
+	}
+	return "cpa:codex:session-instructions:v1:" + scope
+}
+
+func codexCallerHash(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
 	caller, _ := opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
 	if caller == "" {
 		caller, _ = req.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
@@ -122,9 +130,18 @@ func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Opt
 	if caller == "" || len(caller) > 256 {
 		return ""
 	}
+	return kvstore.HashKeyPart(caller)
+}
+
+func codexSessionScope(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, allowClaude bool) string {
+	caller := codexCallerHash(req, opts)
+	if caller == "" {
+		return ""
+	}
 	var sessionID string
 	for name, values := range opts.Headers {
-		if !strings.EqualFold(name, "Session-Id") && !strings.EqualFold(name, "Session_id") && !strings.EqualFold(name, "X-Session-Id") {
+		if !strings.EqualFold(name, "Session-Id") && !strings.EqualFold(name, "Session_id") && !strings.EqualFold(name, "X-Session-Id") &&
+			!(allowClaude && strings.EqualFold(name, "X-Claude-Code-Session-Id")) {
 			continue
 		}
 		for _, value := range values {
@@ -135,10 +152,13 @@ func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Opt
 			sessionID = id
 		}
 	}
+	if sessionID == "" && allowClaude {
+		sessionID = session.ClaudeMetadataSessionID(req.Payload)
+	}
 	if sessionID == "" {
 		return ""
 	}
-	return "cpa:codex:session-instructions:v1:" + kvstore.HashKeyPart(caller) + ":" + kvstore.HashKeyPart(sessionID)
+	return caller + ":" + kvstore.HashKeyPart(sessionID)
 }
 
 func CodexSessionInstructionErrorStatus(err error) int {

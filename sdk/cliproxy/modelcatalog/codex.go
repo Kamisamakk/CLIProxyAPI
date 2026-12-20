@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 )
@@ -16,6 +17,7 @@ type CodexClientModels struct {
 	responsesLite  map[string]bool
 	thinkingLevels map[string][]string
 	effortUpdates  map[string]bool
+	persistent     map[string]CodexPersistentTemplate
 }
 
 // ParseCodexClientModels validates the client templates and indexes their capabilities.
@@ -33,6 +35,7 @@ func ParseCodexClientModels(data []byte) (CodexClientModels, error) {
 		responsesLite:  make(map[string]bool, len(payload.Models)),
 		thinkingLevels: make(map[string][]string, len(payload.Models)),
 		effortUpdates:  make(map[string]bool, len(payload.Models)),
+		persistent:     make(map[string]CodexPersistentTemplate),
 	}
 	for i, model := range payload.Models {
 		slug, err := requiredCodexClientModelString(model, "slug")
@@ -55,6 +58,9 @@ func ParseCodexClientModels(data []byte) (CodexClientModels, error) {
 		index.effortUpdates[slug] = supported
 		key := strings.ToLower(slug)
 		index.thinkingLevels[key] = levels
+		if template, ok := codexPersistentTemplate(model); ok {
+			index.persistent[key] = template
+		}
 		if lite, _ := model["use_responses_lite"].(bool); lite {
 			index.responsesLite[key] = true
 		}
@@ -120,6 +126,48 @@ func (c CodexClientModels) UsesResponsesLite(slug string) bool {
 // ThinkingLevels returns a private copy of the template's reasoning levels.
 func (c CodexClientModels) ThinkingLevels(slug string) []string {
 	return slices.Clone(c.thinkingLevels[strings.ToLower(strings.TrimSpace(slug))])
+}
+
+// CodexPersistentTemplate is the immutable prompt and timing data for one catalog slug.
+type CodexPersistentTemplate struct {
+	Instructions       string
+	BudgetInstructions string
+	DeadlineTemplate   string
+	Budget             time.Duration
+	RefreshInterval    time.Duration
+}
+
+// PersistentTemplate returns the optional mode and time budget for one slug.
+func (c CodexClientModels) PersistentTemplate(slug string) (CodexPersistentTemplate, bool) {
+	template, ok := c.persistent[strings.ToLower(strings.TrimSpace(slug))]
+	return template, ok
+}
+
+// An incomplete optional template disables only this mode, not the whole catalog.
+func codexPersistentTemplate(model map[string]any) (CodexPersistentTemplate, bool) {
+	messages, _ := model["model_messages"].(map[string]any)
+	budget, _ := messages["persistent_turn_budget"].(map[string]any)
+	instructions, _ := requiredCodexClientModelString(messages, "persistent_instructions")
+	budgetInstructions, _ := requiredCodexClientModelString(budget, "instructions")
+	deadline, _ := requiredCodexClientModelString(budget, "deadline_template")
+	seconds, err := requiredCodexClientModelInteger(budget, "budget_seconds", true)
+	if instructions == "" || budgetInstructions == "" || !strings.Contains(deadline, "{{ deadline }}") || err != nil || seconds > math.MaxUint32 {
+		return CodexPersistentTemplate{}, false
+	}
+	var refresh int64
+	if budget["refresh_interval_seconds"] != nil {
+		refresh, err = requiredCodexClientModelInteger(budget, "refresh_interval_seconds", false)
+		if err != nil || refresh > math.MaxUint32 {
+			return CodexPersistentTemplate{}, false
+		}
+	}
+	return CodexPersistentTemplate{
+		Instructions:       instructions,
+		BudgetInstructions: budgetInstructions,
+		DeadlineTemplate:   deadline,
+		Budget:             time.Duration(seconds) * time.Second,
+		RefreshInterval:    time.Duration(refresh) * time.Second,
+	}, true
 }
 
 func validateCodexClientModel(model map[string]any) ([]string, error) {

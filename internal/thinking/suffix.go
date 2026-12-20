@@ -43,6 +43,14 @@ func ParseSuffix(model string) SuffixResult {
 	}
 }
 
+// WorkMode recognizes explicit work modes without adding them to the effort scale.
+func (s SuffixResult) WorkMode() WorkMode {
+	if s.HasSuffix && strings.EqualFold(s.RawSuffix, string(WorkModePersistent)) {
+		return WorkModePersistent
+	}
+	return ""
+}
+
 // HasThinkingSuffix reports whether the model suffix defines a thinking configuration.
 func HasThinkingSuffix(model string) bool {
 	result := ParseSuffix(model)

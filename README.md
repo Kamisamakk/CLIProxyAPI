@@ -141,6 +141,7 @@ PackyCode provides special discounts for our software users: register using <a h
 
 - OpenAI/Gemini/Claude/Grok compatible API endpoints for CLI models
 - OpenAI Codex support (GPT models) via OAuth login
+- [Persistent mode for Codex models](docs/codex-persistent.md) via the OpenAI Responses SDK or a model suffix for OpenAI, Claude and Gemini clients
 - Claude Code support via OAuth login
 - Grok Build support via OAuth login
 - Streaming, non-streaming, and WebSocket responses where supported

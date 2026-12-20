@@ -46,6 +46,12 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 		support = modelInfo.Thinking
 	}
 
+	if config.WorkMode != "" {
+		if config.WorkMode != WorkModePersistent || toFormat != "codex" || support == nil || !HasLevel(support.Modes, string(config.WorkMode)) {
+			return nil, NewThinkingErrorWithModel(ErrThinkingNotSupported, "persistent mode requires a Codex model with persistent support", model)
+		}
+		return &config, nil
+	}
 	if support == nil {
 		if config.Mode != ModeNone {
 			return nil, NewThinkingErrorWithModel(ErrThinkingNotSupported, "thinking not supported for this model", model)
@@ -87,7 +93,7 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 	if config.Mode == ModeLevel {
 		normalizedLevel := ThinkingLevel(strings.ToLower(strings.TrimSpace(string(config.Level))))
 		// Codex sends Persistent as "disabled" on the wire, not as a ranked level or ModeNone.
-		if normalizedLevel == "disabled" && !fromSuffix && isResponsesFormat(fromFormat) && toFormat == "codex" && HasLevel(support.Modes, "persistent") {
+		if normalizedLevel == CodexPersistentEffort && !fromSuffix && isResponsesFormat(fromFormat) && toFormat == "codex" && HasLevel(support.Modes, string(WorkModePersistent)) {
 			config.Level = normalizedLevel
 			return &config, nil
 		}

@@ -259,6 +259,28 @@ func applyThinking(body, sourceBody []byte, model string, fromFormat string, toF
 	return doc.Bytes(), err
 }
 
+// ApplyWorkModeDoc validates an explicit mode against the selected route and
+// delegates its wire representation to the same applier used for effort levels.
+func ApplyWorkModeDoc(doc *ojson.Doc, mode WorkMode, modelInfo *registry.ModelInfo, fromFormat, providerFormat, providerKey string) error {
+	if doc == nil || mode == "" {
+		return nil
+	}
+	applier, _ := resolveProviderApplier(providerFormat, providerKey)
+	if providerKey != "codex" || providerFormat != "codex" || applier == nil {
+		return NewThinkingError(ErrProviderMismatch, "persistent mode requires a Codex target")
+	}
+	config, err := ValidateConfig(ThinkingConfig{WorkMode: mode}, modelInfo, fromFormat, providerFormat, true)
+	if err != nil {
+		return err
+	}
+	valid := doc.Len() > 0
+	if !modelInfo.SupportConfigurationUpdate {
+		stripConfigurationUpdatesDoc(doc, valid)
+	}
+	_, err = invokeProviderApplierOnDoc(applier, doc, &valid, *config, modelInfo)
+	return err
+}
+
 func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, model string, fromFormat string, toFormat string, providerKey string, resolvedModelInfo *registry.ModelInfo, modelInfoResolved bool, summaryConfig SummaryConfig, normalizedUpdatesChanged ...bool) (bool, error) {
 	if doc == nil {
 		return false, nil
@@ -284,6 +306,9 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		if lookedUp := registry.LookupModelInfo(baseModel, providerKey); lookedUp != nil {
 			modelInfo = lookedUp
 		}
+	}
+	if mode := suffixResult.WorkMode(); mode != "" {
+		return true, ApplyWorkModeDoc(doc, mode, modelInfo, fromFormat, providerFormat, providerKey)
 	}
 
 	// Resolve source intent before stripping unsupported target input items.
