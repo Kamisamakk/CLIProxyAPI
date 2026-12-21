@@ -53,10 +53,15 @@ pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value>
     ) {
         return Err("unsupported reasoning effort".into());
     }
-    // WorkBuddy's auxiliary title/summary requests send "none", while every
-    // bridged Codex model is reasoning-only (low..max). Clamp to the lowest
-    // effort the model actually accepts instead of letting upstream reject it.
-    let effort = if effort == "none" { "low" } else { effort };
+    // WorkBuddy's auxiliary title/summary requests (no tools) send "none",
+    // while every bridged Codex model is reasoning-only (low..max). Clamp only
+    // those tool-less auxiliary requests; a real chat message keeps the exact
+    // effort selected in the UI.
+    let effort = if effort == "none" && request["tools"].as_array().is_none_or(Vec::is_empty) {
+        "low"
+    } else {
+        effort
+    };
     let key = match request.get("prompt_cache_key") {
         Some(v) => v.as_str().ok_or("invalid prompt cache key")?,
         None => cache_key,
@@ -131,11 +136,17 @@ pub(super) fn continuation_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn base(effort: &str) -> Value {
+        json!({"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":effort})
+    }
     #[test]
-    fn clamps_none_effort_to_low() {
-        let req = json!({"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"});
-        assert_eq!(request_options(&req, "k").unwrap()["reasoning"]["effort"], "low");
-        let req = json!({"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"});
-        assert_eq!(request_options(&req, "k").unwrap()["reasoning"]["effort"], "high");
+    fn clamps_none_only_for_tool_less_auxiliary_requests() {
+        assert_eq!(request_options(&base("none"), "k").unwrap()["reasoning"]["effort"], "low");
+        let mut with_tools = base("none");
+        with_tools["tools"] = json!([{"type":"function","function":{"name":"Read","parameters":{"type":"object"}}}]);
+        assert_eq!(request_options(&with_tools, "k").unwrap()["reasoning"]["effort"], "none");
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(request_options(&base(effort), "k").unwrap()["reasoning"]["effort"], effort);
+        }
     }
 }

@@ -35,6 +35,15 @@ fn only_message(m: &Value, allowed: &[&str]) -> bool {
     })
 }
 
+// Text content parts may carry display-only annotations (for example citations
+// WorkBuddy renders in the transcript). They are never sent to the model.
+fn text_part(part: &Value) -> bool {
+    part.as_object().is_some_and(|obj| {
+        obj.keys()
+            .all(|k| matches!(k.as_str(), "type" | "text" | "annotations"))
+    })
+}
+
 // Only hash a normalized spelling when parsing it is lossless. serde_json
 // rounds very large numbers and some decimal values to f64. Preserve the raw
 // spelling for these cases rather than treating distinct inputs as equal.
@@ -139,7 +148,7 @@ fn content_parts(value: &Value, role: &str) -> Result<Vec<Value>> {
     let mut parts = Vec::with_capacity(content.len());
     for part in content {
         match string(part, "type")? {
-            "text" | "input_text" | "output_text" if only(part, &["type", "text"]) => {
+            "text" | "input_text" | "output_text" if text_part(part) => {
                 parts.push(json!({"type":kind,"text":string(part,"text")?}));
             }
             "image_url"
@@ -281,7 +290,7 @@ pub(super) fn batch_text(result: &Value) -> Option<&str> {
     let [part] = output.as_array()?.as_slice() else {
         return None;
     };
-    if !only(part, &["type", "text"])
+    if !text_part(part)
         || !matches!(
             part["type"].as_str(),
             Some("text" | "input_text" | "output_text")
@@ -380,6 +389,17 @@ mod tests {
         assert_eq!(input[1]["type"], "function_call_output");
         // Unknown semantic fields are still rejected.
         let bad = json!({"role":"user","content":"hi","name":"x"});
+        assert!(message_item(&bad).is_err());
+    }
+
+    #[test]
+    fn ignores_display_annotations_on_text_parts() {
+        let assistant = json!({"role":"assistant","content":[{"type":"text","text":"see [1]","annotations":[{"type":"url_citation","url":"https://example.com"}]}],"agent":"a","traceId":"t"});
+        let items = assistant_items(&assistant, false).unwrap();
+        assert_eq!(items[0]["content"], json!([{"type":"output_text","text":"see [1]"}]));
+        let user = json!({"role":"user","content":[{"type":"text","text":"hi","annotations":[]}],"startsNewUserRequest":true});
+        assert_eq!(message_item(&user).unwrap()["role"], "user");
+        let bad = json!({"role":"user","content":[{"type":"text","text":"hi","image_url":{"url":"x"}}]});
         assert!(message_item(&bad).is_err());
     }
 
