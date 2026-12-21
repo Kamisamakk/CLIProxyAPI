@@ -6,6 +6,35 @@ use super::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+// WorkBuddy attaches per-message tracing, usage and display metadata that is
+// never sent to the model. Ignore these transport fields when validating the
+// semantic message shape; unknown semantic fields are still rejected.
+const MESSAGE_METADATA: &[&str] = &[
+    "agent",
+    "argumentsDisplayText",
+    "clientMeta",
+    "codebuddy.ai/toolMode",
+    "conversationRequestId",
+    "messageId",
+    "model",
+    "rawUsage",
+    "replacesUserMessageId",
+    "requestModelId",
+    "requestModelName",
+    "rootRequestId",
+    "startsNewUserRequest",
+    "stepSeq",
+    "traceId",
+    "usage",
+];
+
+fn only_message(m: &Value, allowed: &[&str]) -> bool {
+    m.as_object().is_some_and(|obj| {
+        obj.keys()
+            .all(|k| allowed.contains(&k.as_str()) || MESSAGE_METADATA.contains(&k.as_str()))
+    })
+}
+
 // Only hash a normalized spelling when parsing it is lossless. serde_json
 // rounds very large numbers and some decimal values to f64. Preserve the raw
 // spelling for these cases rather than treating distinct inputs as equal.
@@ -91,7 +120,7 @@ pub(super) fn short_system(messages: &[Value]) -> bool {
         && messages[0]["content"]
             .as_str()
             .is_some_and(|s| !s.trim().is_empty() && s.len() <= 4096)
-        && only(&messages[0], &["role", "content"])
+        && only_message(&messages[0], &["role", "content"])
         && !messages[1..]
             .iter()
             .any(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
@@ -154,7 +183,7 @@ fn projected_message(role: &str, content: &Value) -> Result<Value> {
 }
 
 pub(super) fn message_item(m: &Value) -> Result<Value> {
-    if !only(m, &["role", "content"]) {
+    if !only_message(m, &["role", "content"]) {
         return Err("unsupported message field".into());
     }
     let role = match string(m, "role")? {
@@ -166,7 +195,7 @@ pub(super) fn message_item(m: &Value) -> Result<Value> {
 }
 
 pub(super) fn assistant_items(m: &Value, for_digest: bool) -> Result<Value> {
-    if !only(
+    if !only_message(
         m,
         &[
             "role",
@@ -274,7 +303,7 @@ pub(super) fn ordered_results<'a>(
     }
     let mut by_id = HashMap::with_capacity(tail.len());
     for m in tail {
-        if m["role"] != "tool" || !only(m, &["role", "content", "tool_call_id"]) {
+        if m["role"] != "tool" || !only_message(m, &["role", "content", "tool_call_id"]) {
             return Err("invalid tool result".into());
         }
         if by_id.insert(key(string(m, "tool_call_id")?), m).is_some() {
@@ -337,6 +366,22 @@ pub(super) fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_workbuddy_message_metadata() {
+        let user = json!({"role":"user","content":[{"type":"text","text":"hi"}],"agent":"a","conversationRequestId":"c","startsNewUserRequest":true,"clientMeta":{}});
+        assert_eq!(message_item(&user).unwrap()["role"], "user");
+        let assistant = json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{}"}}],"reasoning":"thinking","agent":"a","usage":{},"codebuddy.ai/toolMode":"x","argumentsDisplayText":"{}"});
+        let items = assistant_items(&assistant, true).unwrap();
+        assert_eq!(items[0]["type"], "function_call");
+        let tool = json!({"role":"tool","tool_call_id":"call_1","content":"ok","agent":"a","messageId":"m","model":"gpt-6.3-astra","traceId":"t"});
+        let input = full_input(&[assistant, tool]).unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[1]["type"], "function_call_output");
+        // Unknown semantic fields are still rejected.
+        let bad = json!({"role":"user","content":"hi","name":"x"});
+        assert!(message_item(&bad).is_err());
+    }
 
     #[test]
     fn projection_preserves_large_image_text_and_wire_order() {

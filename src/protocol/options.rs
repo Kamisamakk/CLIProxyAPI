@@ -53,6 +53,10 @@ pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value>
     ) {
         return Err("unsupported reasoning effort".into());
     }
+    // WorkBuddy's auxiliary title/summary requests send "none", while every
+    // bridged Codex model is reasoning-only (low..max). Clamp to the lowest
+    // effort the model actually accepts instead of letting upstream reject it.
+    let effort = if effort == "none" { "low" } else { effort };
     let key = match request.get("prompt_cache_key") {
         Some(v) => v.as_str().ok_or("invalid prompt cache key")?,
         None => cache_key,
@@ -122,4 +126,16 @@ pub(super) fn continuation_key(
     }
     hash.update([protocol as u8, u8::from(lite_text), u8::from(batch_capable)]);
     hash.finalize().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clamps_none_effort_to_low() {
+        let req = json!({"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"});
+        assert_eq!(request_options(&req, "k").unwrap()["reasoning"]["effort"], "low");
+        let req = json!({"model":"gpt-6.3-astra","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"});
+        assert_eq!(request_options(&req, "k").unwrap()["reasoning"]["effort"], "high");
+    }
 }
