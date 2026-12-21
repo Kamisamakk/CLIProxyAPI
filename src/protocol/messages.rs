@@ -6,32 +6,28 @@ use super::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-// WorkBuddy attaches per-message tracing, usage and display metadata that is
-// never sent to the model. Ignore these transport fields when validating the
-// semantic message shape; unknown semantic fields are still rejected.
-const MESSAGE_METADATA: &[&str] = &[
-    "agent",
-    "argumentsDisplayText",
-    "clientMeta",
-    "codebuddy.ai/toolMode",
-    "conversationRequestId",
-    "messageId",
-    "model",
-    "rawUsage",
-    "replacesUserMessageId",
-    "requestModelId",
-    "requestModelName",
-    "rootRequestId",
-    "startsNewUserRequest",
-    "stepSeq",
-    "traceId",
-    "usage",
+// WorkBuddy attaches per-message tracing, queue, usage and display metadata
+// (for example agent, messageId, usage, isMeta, queuePosition) that is never
+// sent to the model. Unknown message fields are ignored unless they are Chat
+// Completions semantic fields that this bridge cannot safely drop.
+const SEMANTIC_MESSAGE_FIELDS: &[&str] = &[
+    "audio",
+    "content",
+    "function_call",
+    "name",
+    "reasoning",
+    "reasoning_content",
+    "refusal",
+    "role",
+    "tool_call_id",
+    "tool_calls",
 ];
 
 fn only_message(m: &Value, allowed: &[&str]) -> bool {
     m.as_object().is_some_and(|obj| {
-        obj.keys()
-            .all(|k| allowed.contains(&k.as_str()) || MESSAGE_METADATA.contains(&k.as_str()))
+        obj.keys().all(|k| {
+            allowed.contains(&k.as_str()) || !SEMANTIC_MESSAGE_FIELDS.contains(&k.as_str())
+        })
     })
 }
 
@@ -378,18 +374,29 @@ mod tests {
 
     #[test]
     fn ignores_workbuddy_message_metadata() {
-        let user = json!({"role":"user","content":[{"type":"text","text":"hi"}],"agent":"a","conversationRequestId":"c","startsNewUserRequest":true,"clientMeta":{}});
+        let user = json!({"role":"user","content":[{"type":"text","text":"hi"}],"agent":"a","conversationRequestId":"c","startsNewUserRequest":true,"clientMeta":{},"isMeta":true});
         assert_eq!(message_item(&user).unwrap()["role"], "user");
-        let assistant = json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{}"}}],"reasoning":"thinking","agent":"a","usage":{},"codebuddy.ai/toolMode":"x","argumentsDisplayText":"{}"});
+        let assistant = json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"Read","arguments":"{}"}}],"reasoning":"thinking","agent":"a","usage":{},"codebuddy.ai/toolMode":"x","argumentsDisplayText":"{}","queuePosition":1,"queueTotal":1});
         let items = assistant_items(&assistant, true).unwrap();
         assert_eq!(items[0]["type"], "function_call");
-        let tool = json!({"role":"tool","tool_call_id":"call_1","content":"ok","agent":"a","messageId":"m","model":"gpt-6.3-astra","traceId":"t"});
+        let tool = json!({"role":"tool","tool_call_id":"call_1","content":"ok","agent":"a","messageId":"m","model":"gpt-6.3-astra","traceId":"t","stepSeq":3});
         let input = full_input(&[assistant, tool]).unwrap();
         assert_eq!(input.len(), 2);
         assert_eq!(input[1]["type"], "function_call_output");
-        // Unknown semantic fields are still rejected.
-        let bad = json!({"role":"user","content":"hi","name":"x"});
-        assert!(message_item(&bad).is_err());
+        // Unknown semantic fields are still rejected instead of being dropped.
+        for bad in [
+            json!({"role":"user","content":"hi","name":"x"}),
+            json!({"role":"user","content":"hi","tool_calls":[]}),
+            json!({"role":"assistant","content":"hi","name":"x"}),
+            json!({"role":"tool","tool_call_id":"call_1","content":"ok","tool_calls":[]}),
+        ] {
+            let rejected = match bad["role"].as_str() {
+                Some("user") | Some("system") | Some("developer") => message_item(&bad).is_err(),
+                Some("assistant") => assistant_items(&bad, false).is_err(),
+                _ => ordered_results(std::slice::from_ref(&bad), &[[0u8; 32]]).is_err(),
+            };
+            assert!(rejected, "semantic field must be rejected: {bad}");
+        }
     }
 
     #[test]
