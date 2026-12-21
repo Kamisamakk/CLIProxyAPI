@@ -112,7 +112,15 @@ impl Runtime {
             let empty = History::default();
             let prepare = |h: &History| {
                 h.plan(&turn.req, &turn.id.cache, self.tool_wire, &turn.summary)
-                    .map_err(|_| "invalid_chat_request")
+                    .map_err(|reason| {
+                        // Only fixed labels and counts. Never log raw history, tool IDs or arguments.
+                        let messages = turn.req["messages"].as_array().map_or(0, Vec::len);
+                        let tools = turn.req["tools"].as_array().map_or(0, Vec::len);
+                        eprintln!(
+                            "request_rejected reason={reason:?} messages={messages} tools={tools}"
+                        );
+                        "invalid_chat_request"
+                    })
             };
             let mut plan = turn
                 .app

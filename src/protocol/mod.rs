@@ -11,7 +11,7 @@ use messages::{
     assistant_items, batch_text, full_input, message_item, ordered_results, result_item,
     short_system,
 };
-pub(crate) use messages::{canonical_calls, strip_message_metadata};
+pub(crate) use messages::{canonical_calls, prune_cancelled_turns, strip_message_metadata};
 use options::request_options;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,7 +19,8 @@ use std::collections::HashSet;
 use tools::{Tools, batch_declaration, compact_declaration};
 
 type Fingerprint = [u8; 32];
-type Result<T> = std::result::Result<T, String>;
+// Static codes only: a protocol rejection must never log caller content.
+type Result<T> = std::result::Result<T, &'static str>;
 const BATCH: &str = "workbuddy_batch";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ToolWire {
@@ -132,7 +133,7 @@ fn only(v: &Value, allowed: &[&str]) -> bool {
 fn string<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
     v.get(field)
         .and_then(Value::as_str)
-        .ok_or_else(|| "missing or invalid string field".into())
+        .ok_or("missing or invalid string field")
 }
 
 impl History {
@@ -172,7 +173,7 @@ impl History {
             if let Some(calls) = msg["tool_calls"].as_array() {
                 for call in calls {
                     if !historical_ids.insert(key(string(call, "id")?)) {
-                        return Err("duplicate historical tool call ID".into());
+                        return Err("duplicate historical tool call ID");
                     }
                 }
             }

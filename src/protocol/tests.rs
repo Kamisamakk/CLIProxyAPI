@@ -738,3 +738,54 @@ fn stripping_stops_at_message_fields_and_text_annotations() {
     }
     assert!(assistant_items(&items[4], false).is_err());
 }
+
+#[test]
+fn interrupted_reasoning_does_not_poison_the_next_user_turn() {
+    for content in [Value::Null, json!(""), json!([])] {
+        let mut r = request();
+        let messages = r["messages"].as_array_mut().unwrap();
+        messages.extend([
+            json!({"role":"assistant","content":content,"reasoning_content":"partial","isPartialAborted":true}),
+            json!({"role":"user","content":"continue"}),
+        ]);
+        strip_message_metadata(messages);
+        prune_cancelled_turns(messages);
+        let plan = History::default().prepare(&r, "lane").unwrap();
+        assert_eq!(plan.wire["input"].as_array().unwrap().len(), 3);
+        assert_eq!(plan.wire["input"][2]["content"][0]["text"], "continue");
+        assert!(!plan.wire.to_string().contains("partial"));
+    }
+}
+#[test]
+fn interruption_cleanup_preserves_semantic_fields_and_missing_tool_results() {
+    let mut calls = tools_request();
+    let messages = calls["messages"].as_array_mut().unwrap();
+    messages.extend([
+        assistant(),
+        json!({"role":"assistant","content":null,"reasoning":"partial"}),
+        json!({"role":"user","content":"next"}),
+    ]);
+    prune_cancelled_turns(messages);
+    assert_eq!(messages[2], assistant());
+    assert_eq!(
+        History::default().prepare(&calls, "lane").err(),
+        Some("incomplete tool batch")
+    );
+    for item in [
+        json!({"role":"assistant","content":null,"refusal":"reason"}),
+        json!({"role":"assistant","content":null,"audio":{}}),
+        json!({"role":"assistant","content":"visible"}),
+        json!({"role":"assistant","tool_calls":[{}]}),
+        json!({"role":"tool","content":null,"tool_call_id":"a"}),
+    ] {
+        let mut history = vec![item.clone(), json!({"role":"user","content":"next"})];
+        prune_cancelled_turns(&mut history);
+        assert_eq!(history[0], item);
+    }
+    let mut tail = vec![
+        json!({"role":"user","content":"q"}),
+        json!({"role":"assistant","content":null}),
+    ];
+    prune_cancelled_turns(&mut tail);
+    assert_eq!(tail.len(), 2);
+}

@@ -56,6 +56,7 @@ impl Turn {
                 // Other providers keep their own field validation.
                 if matches!(route, crate::catalog::Route::Codex) {
                     crate::protocol::strip_message_metadata(messages);
+                    crate::protocol::prune_cancelled_turns(messages);
                 }
                 let legacy = app.receipts.has_legacy();
                 let can_issue = req["tools"].as_array().is_some_and(|v| !v.is_empty())

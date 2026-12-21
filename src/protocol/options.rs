@@ -23,25 +23,25 @@ pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value>
             "n",
         ],
     ) {
-        return Err("unsupported WorkBuddy Chat option".into());
+        return Err("unsupported WorkBuddy Chat option");
     }
     let model = string(request, "model")?;
     if !model.starts_with("gpt-") || !identifier(model) {
-        return Err("unsupported GPT model".into());
+        return Err("unsupported GPT model");
     }
     if request.get("n").is_some_and(|v| v != 1) || request.get("store").is_some_and(|v| v != false)
     {
-        return Err("multiple choices and stored responses are unsupported".into());
+        return Err("multiple choices and stored responses are unsupported");
     }
     if request.get("stream").is_some_and(|v| !v.is_boolean())
         || request.get("stream_options").is_some_and(|v| {
             !only(v, &["include_usage"]) || v.get("include_usage").is_some_and(|a| !a.is_boolean())
         })
     {
-        return Err("unsupported stream options".into());
+        return Err("unsupported stream options");
     }
     if request.get("service_tier").is_some_and(|v| v != "default") {
-        return Err("only default service tier is supported".into());
+        return Err("only default service tier is supported");
     }
     let effort = match request.get("reasoning_effort") {
         None => "medium",
@@ -51,7 +51,7 @@ pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value>
         effort,
         "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
     ) {
-        return Err("unsupported reasoning effort".into());
+        return Err("unsupported reasoning effort");
     }
     // WorkBuddy sends "none" for some tool-less title and summary requests.
     // The wire format does not identify the originating UI operation, so this
@@ -66,7 +66,7 @@ pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value>
         None => cache_key,
     };
     if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
-        return Err("invalid prompt cache key".into());
+        return Err("invalid prompt cache key");
     }
     let parallel = request
         .get("parallel_tool_calls")
@@ -91,7 +91,7 @@ pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value>
                 .get("max_output_tokens")
                 .is_some_and(|old| old != tokens)
             {
-                return Err("conflicting token limits".into());
+                return Err("conflicting token limits");
             }
             out["max_output_tokens"] = json!(tokens);
         }

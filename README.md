@@ -1,8 +1,12 @@
 # WorkBuddy Rust Bridge
 
-**2.0.4** · [First-turn results](FIRST_TURN_CN.md) · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](NETWORK_CN.md)
+**2.0.5** · [First-turn results](FIRST_TURN_CN.md) · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](NETWORK_CN.md)
 
 One Rust process exposes Chat Completions on `127.0.0.1:8318`. The default Codex adapter keeps session-owned WebSockets and verified incremental context. Optional OpenAI-compatible endpoints use explicit model names and independent HTTP pools. WorkBuddy authorizes and executes tools.
+
+## Cancelled turns · 2.0.5
+
+On the Codex route, a cancelled turn can leave an empty assistant message containing only partial reasoning. The bridge skips this placeholder when there is a later user message. Tool calls, results and visible messages retain their original order. A local 422 now logs a static rejection reason and item counts.
 
 ## WorkBuddy compatibility · 2.0.4
 

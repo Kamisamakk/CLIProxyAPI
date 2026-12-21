@@ -1,8 +1,12 @@
 # WorkBuddy Rust Bridge
 
-**2.0.4** · [首轮实测](FIRST_TURN_CN.md) · [续轮首字分段报告](FOLLOWUP_CN.md) · [Windows x64 下载](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [架构图](ARCHITECTURE_CN.md) · [三端报告](NETWORK_CN.md) · [English](README.md)
+**2.0.5** · [首轮实测](FIRST_TURN_CN.md) · [续轮首字分段报告](FOLLOWUP_CN.md) · [Windows x64 下载](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [使用说明](USAGE_CN.md) · [供应商配置](PROVIDERS_CN.md) · [架构图](ARCHITECTURE_CN.md) · [三端报告](NETWORK_CN.md) · [English](README.md)
 
 一个 Rust 进程在 `127.0.0.1:8318` 为 WorkBuddy 提供 Chat Completions 接口。默认直连 Codex，保留 WebSocket 长连接、上下文增量和工具续接。可按模型名显式接入其他 OpenAI 兼容服务。WorkBuddy 负责工具授权和执行。
+
+## 取消后的会话恢复 · 2.0.5
+
+取消推理后，历史里可能留下无正文、无工具调用的助手占位消息。Codex 路由会在已有后续用户消息时跳过该占位，保留实际正文、工具调用和工具结果的顺序。若请求校验仍失败，本地日志会显示固定的拒绝原因和条目数量。
 
 ## WorkBuddy 兼容性 · 2.0.4
 

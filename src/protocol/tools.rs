@@ -46,11 +46,11 @@ impl Tools {
                     || !only(tool, &["type", "function"])
                     || !only(f, &["name", "description", "parameters", "strict"])
                 {
-                    return Err("unsupported tool declaration".into());
+                    return Err("unsupported tool declaration");
                 }
                 let name = string(f, "name")?;
                 if !function_name(name) || !allowed.insert(name.to_owned()) || name == BATCH {
-                    return Err("invalid, duplicate or reserved tool name".into());
+                    return Err("invalid, duplicate or reserved tool name");
                 }
                 let schema = &f["parameters"];
                 let strict = f
@@ -60,7 +60,7 @@ impl Tools {
                 if schema["type"] != "object"
                     || f.get("description").is_some_and(|d| !d.is_string())
                 {
-                    return Err("invalid function schema".into());
+                    return Err("invalid function schema");
                 }
                 batch = batch && !strict && embeddable(schema, 0, &mut budget);
             }
@@ -80,12 +80,12 @@ impl Tools {
             {
                 let name = string(&c["function"], "name")?;
                 if !allowed.contains(name) {
-                    return Err("unknown forced tool".into());
+                    return Err("unknown forced tool");
                 }
                 allowed.retain(|n| n == name);
                 Some(json!({"type":"function","name":name}))
             }
-            _ => return Err("unsupported tool choice".into()),
+            _ => return Err("unsupported tool choice"),
         };
         Ok(Self {
             allowed,

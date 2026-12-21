@@ -45,6 +45,39 @@ pub(crate) fn strip_message_metadata(messages: &mut [Value]) {
     }
 }
 
+/// A cancelled reasoning stream can leave an assistant placeholder before
+/// the next user message. No visible item exists to project or replay. A
+/// tool call, refusal or any other semantic field must still be validated.
+pub(crate) fn prune_cancelled_turns(messages: &mut Vec<Value>) {
+    let placeholder = |m: &Value| {
+        m["role"] == "assistant"
+            && only(
+                m,
+                &[
+                    "role",
+                    "content",
+                    "reasoning",
+                    "reasoning_content",
+                    "tool_calls",
+                ],
+            )
+            && (m["content"].is_null()
+                || m["content"] == ""
+                || m["content"].as_array().is_some_and(Vec::is_empty))
+            && (m["tool_calls"].is_null() || m["tool_calls"].as_array().is_some_and(Vec::is_empty))
+    };
+    // Never elide an unfinished tail or alter the order of tool results.
+    let Some(next_user) = messages.iter().rposition(|m| m["role"] == "user") else {
+        return;
+    };
+    let mut index = 0;
+    messages.retain(|m| {
+        let keep = index >= next_user || !placeholder(m);
+        index += 1;
+        keep
+    });
+}
+
 fn only_message(m: &Value, allowed: &[&str]) -> bool {
     m.as_object().is_some_and(|obj| {
         obj.keys().all(|k| {
@@ -174,29 +207,29 @@ fn content_parts(value: &Value, role: &str) -> Result<Vec<Value>> {
             {
                 let image = &part["image_url"];
                 if !only(image, &["url", "detail"]) {
-                    return Err("unsupported image parameters".into());
+                    return Err("unsupported image parameters");
                 }
                 let url = string(image, "url")?;
                 if !url.starts_with("data:image/")
                     && !url.starts_with("https://")
                     && !url.starts_with("http://")
                 {
-                    return Err("unsupported image URL".into());
+                    return Err("unsupported image URL");
                 }
                 let mut item = json!({"type":"input_image","image_url":url});
                 if let Some(detail) = image.get("detail") {
                     if !matches!(detail.as_str(), Some("high" | "low" | "auto" | "original")) {
-                        return Err("invalid image detail".into());
+                        return Err("invalid image detail");
                     }
                     item["detail"] = detail.clone();
                 }
                 parts.push(item);
             }
-            _ => return Err("unsupported content part".into()),
+            _ => return Err("unsupported content part"),
         }
     }
     if parts.is_empty() {
-        return Err("empty content list".into());
+        return Err("empty content list");
     }
     Ok(parts)
 }
@@ -211,12 +244,12 @@ fn projected_message(role: &str, content: &Value) -> Result<Value> {
 
 pub(super) fn message_item(m: &Value) -> Result<Value> {
     if !only_message(m, &["role", "content"]) {
-        return Err("unsupported message field".into());
+        return Err("unsupported message field");
     }
     let role = match string(m, "role")? {
         "system" | "developer" => "developer",
         "user" => "user",
-        _ => return Err("unsupported role".into()),
+        _ => return Err("unsupported role"),
     };
     projected_message(role, &m["content"])
 }
@@ -233,7 +266,7 @@ pub(super) fn assistant_items(m: &Value, for_digest: bool) -> Result<Value> {
         ],
     ) || m["role"] != "assistant"
     {
-        return Err("unsupported assistant message".into());
+        return Err("unsupported assistant message");
     }
     let mut result = Vec::new();
     if !m["content"].is_null()
@@ -254,7 +287,7 @@ pub(super) fn assistant_items(m: &Value, for_digest: bool) -> Result<Value> {
                     .is_some_and(|i| i.as_u64() != Some(index as u64))
                 || !only(&c["function"], &["name", "arguments"])
             {
-                return Err("unsupported historical tool call".into());
+                return Err("unsupported historical tool call");
             }
             let id = string(c, "id")?;
             let name = string(&c["function"], "name")?;
@@ -264,12 +297,12 @@ pub(super) fn assistant_items(m: &Value, for_digest: bool) -> Result<Value> {
                 || !function_name(name)
                 || args.len() > MAX_ARGUMENT_BYTES
             {
-                return Err("invalid historical function call".into());
+                return Err("invalid historical function call");
             }
             let parsed =
                 crate::events::parse(args).map_err(|_| "invalid historical function call")?;
             if !parsed.is_object() {
-                return Err("invalid historical function call".into());
+                return Err("invalid historical function call");
             }
             let normalized = if for_digest {
                 canonical_arguments(args, parsed)
@@ -282,7 +315,7 @@ pub(super) fn assistant_items(m: &Value, for_digest: bool) -> Result<Value> {
         }
     }
     if result.is_empty() {
-        return Err("empty assistant message".into());
+        return Err("empty assistant message");
     }
     Ok(Value::Array(result))
 }
@@ -326,24 +359,20 @@ pub(super) fn ordered_results<'a>(
     calls: &[Fingerprint],
 ) -> Result<Vec<&'a Value>> {
     if tail.len() != calls.len() {
-        return Err("incomplete tool results".into());
+        return Err("incomplete tool results");
     }
     let mut by_id = HashMap::with_capacity(tail.len());
     for m in tail {
         if m["role"] != "tool" || !only_message(m, &["role", "content", "tool_call_id"]) {
-            return Err("invalid tool result".into());
+            return Err("invalid tool result");
         }
         if by_id.insert(key(string(m, "tool_call_id")?), m).is_some() {
-            return Err("duplicate tool result".into());
+            return Err("duplicate tool result");
         }
     }
     calls
         .iter()
-        .map(|id| {
-            by_id
-                .remove(id)
-                .ok_or_else(|| "unknown tool result ID".into())
-        })
+        .map(|id| by_id.remove(id).ok_or("unknown tool result ID"))
         .collect()
 }
 
@@ -354,12 +383,12 @@ pub(super) fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
     for (i, m) in messages.iter().enumerate() {
         let role = string(m, "role")?;
         if role != "tool" && !pending.is_empty() {
-            return Err("incomplete tool batch".into());
+            return Err("incomplete tool batch");
         }
         match role {
             "assistant" => {
                 let Value::Array(items) = assistant_items(m, false)? else {
-                    return Err("invalid assistant history".into());
+                    return Err("invalid assistant history");
                 };
                 for item in items {
                     if item["type"] == "function_call" {
@@ -370,7 +399,7 @@ pub(super) fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
             }
             "tool" => {
                 if pending.is_empty() {
-                    return Err("unexpected or duplicate tool result".into());
+                    return Err("unexpected or duplicate tool result");
                 }
                 received += 1;
                 if received == pending.len() {
@@ -385,7 +414,7 @@ pub(super) fn full_input(messages: &[Value]) -> Result<Vec<Value>> {
         }
     }
     if !pending.is_empty() {
-        return Err("missing tool result".into());
+        return Err("missing tool result");
     }
     Ok(input)
 }

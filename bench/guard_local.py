@@ -393,6 +393,20 @@ def metadata(client, mock):
     local.emit("metadata", passed=True, retry=409, parent=True, creates=2, invalid_semantics=422)
 
 
+def cancelled_history(client, mock):
+    request = json.loads(body(marker(29)))
+    request["messages"][:0] = [
+        dict(role="user", content="Synthetic cancelled turn."),
+        dict(role="assistant", content=None, reasoning_content="partial", isPartialAborted=True),
+    ]
+    status, _ = client.tool_turn(request, str(uuid.uuid4()), str(uuid.uuid4()))
+    check(status == 200 and len(mock.observed) == 1, "cancelled_history_rejected")
+    wire = mock.observed[0][1]
+    check(len(wire["input"]) == 2 and all(item["role"] == "user" for item in wire["input"])
+          and "partial" not in json.dumps(wire["input"]), "cancelled_reasoning_forwarded")
+    local.emit("cancelled_history", passed=True, status=status, creates=1, visible_items=2)
+
+
 def effort(client, mock):
     for i, (tools, requested, actual) in enumerate([
             (False, "none", "low"), (True, "none", "none"), (False, "max", "max")]):
@@ -695,6 +709,8 @@ def run(args):
                 metadata(client, mock)
             with fixture(binary, tmp, key, "order") as (client, mock):
                 effort(client, mock)
+            with fixture(binary, tmp, key, "order") as (client, mock):
+                cancelled_history(client, mock)
         if args.reaper:
             with fixture(binary, tmp, key, "reaper") as (client, mock):
                 reaper(client, mock)
