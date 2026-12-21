@@ -5,7 +5,29 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::Value;
 use std::{pin::Pin, time::Duration};
-use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message, Utf8Bytes, error::ProtocolError};
+
+/// A fixed diagnostic label, never the peer's close reason or error message.
+fn read_failure(frame: Option<Result<Message, WsError>>) -> &'static str {
+    match frame {
+        None => "eof",
+        Some(Ok(Message::Close(_))) => "peer_close",
+        Some(Ok(_)) => "unexpected_frame",
+        Some(Err(WsError::Io(e))) => match e.kind() {
+            std::io::ErrorKind::ConnectionReset => "tcp_reset",
+            std::io::ErrorKind::TimedOut => "timeout",
+            std::io::ErrorKind::UnexpectedEof => "unexpected_eof",
+            _ => "io",
+        },
+        Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {
+            "no_close_handshake"
+        }
+        Some(Err(WsError::Protocol(_))) => "protocol",
+        Some(Err(WsError::Capacity(_))) => "capacity",
+        Some(Err(WsError::ConnectionClosed | WsError::AlreadyClosed)) => "closed",
+        Some(Err(_)) => "other",
+    }
+}
 
 const HTTPS: &str = "https://chatgpt.com/backend-api/codex/responses";
 
@@ -98,7 +120,10 @@ impl Upstream {
                 Self::Ws(socket) => match socket.inner.next().await {
                     Some(Ok(Message::Text(frame))) => return Ok(frame),
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    _ => return Err("websocket_closed_or_invalid"),
+                    failed => {
+                        eprintln!("ws_read_failure kind={}", read_failure(failed));
+                        return Err("websocket_closed_or_invalid");
+                    }
                 },
                 Self::Http {
                     body,

@@ -23,6 +23,28 @@ const SEMANTIC_MESSAGE_FIELDS: &[&str] = &[
     "tool_calls",
 ];
 
+/// Remove only fields the Codex projection ignores. Never walk user JSON,
+/// function arguments, tool declarations, images or tool result payloads.
+pub(crate) fn strip_message_metadata(messages: &mut [Value]) {
+    for message in messages {
+        let Some(fields) = message.as_object_mut() else {
+            continue;
+        };
+        fields.retain(|k, _| SEMANTIC_MESSAGE_FIELDS.contains(&k.as_str()));
+        if let Some(parts) = fields.get_mut("content").and_then(Value::as_array_mut) {
+            for part in parts {
+                if matches!(
+                    part["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                ) && let Some(obj) = part.as_object_mut()
+                {
+                    obj.shift_remove("annotations");
+                }
+            }
+        }
+    }
+}
+
 fn only_message(m: &Value, allowed: &[&str]) -> bool {
     m.as_object().is_some_and(|obj| {
         obj.keys().all(|k| {
@@ -403,10 +425,14 @@ mod tests {
     fn ignores_display_annotations_on_text_parts() {
         let assistant = json!({"role":"assistant","content":[{"type":"text","text":"see [1]","annotations":[{"type":"url_citation","url":"https://example.com"}]}],"agent":"a","traceId":"t"});
         let items = assistant_items(&assistant, false).unwrap();
-        assert_eq!(items[0]["content"], json!([{"type":"output_text","text":"see [1]"}]));
+        assert_eq!(
+            items[0]["content"],
+            json!([{"type":"output_text","text":"see [1]"}])
+        );
         let user = json!({"role":"user","content":[{"type":"text","text":"hi","annotations":[]}],"startsNewUserRequest":true});
         assert_eq!(message_item(&user).unwrap()["role"], "user");
-        let bad = json!({"role":"user","content":[{"type":"text","text":"hi","image_url":{"url":"x"}}]});
+        let bad =
+            json!({"role":"user","content":[{"type":"text","text":"hi","image_url":{"url":"x"}}]});
         assert!(message_item(&bad).is_err());
     }
 

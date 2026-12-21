@@ -41,14 +41,21 @@ impl Turn {
         let (req, model, route, summary, keys) = app
             .work
             .run(heavy, || {
-                let req = events::parse_bytes(&body).map_err(|_| "invalid_json")?;
+                let mut req = events::parse_bytes(&body).map_err(|_| "invalid_json")?;
                 let model = req["model"].as_str().ok_or("unknown_model")?.to_owned();
                 let route = app.catalog.resolve(&model)?;
                 if req.get("service_tier").is_some_and(|v| v != "default") {
                     return Err("default_tier_only");
                 }
-                if req["messages"].as_array().is_none_or(Vec::is_empty) {
-                    return Err("invalid_chat_request");
+                let messages = req
+                    .get_mut("messages")
+                    .and_then(serde_json::Value::as_array_mut)
+                    .filter(|items| !items.is_empty())
+                    .ok_or("invalid_chat_request")?;
+                // Receipt, prefix and wire must agree on message semantics.
+                // Other providers keep their own field validation.
+                if matches!(route, crate::catalog::Route::Codex) {
+                    crate::protocol::strip_message_metadata(messages);
                 }
                 let legacy = app.receipts.has_legacy();
                 let can_issue = req["tools"].as_array().is_some_and(|v| !v.is_empty())

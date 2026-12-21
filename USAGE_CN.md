@@ -6,7 +6,7 @@
 
 ## 快速启动
 
-2.0.3 默认启用 Codex，可通过[供应商配置](PROVIDERS_CN.md)添加 OpenAI 兼容 Chat 服务或仅启用 Chat。以下默认启动方式沿用 Codex 登录。
+2.0.4 默认启用 Codex，可通过[供应商配置](PROVIDERS_CN.md)添加 OpenAI 兼容 Chat 服务或仅启用 Chat。以下默认启动方式沿用 Codex 登录。
 
 Windows x64 可下载[正式版压缩包](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest)，核对 SHA-256 后解压。启动前准备本机 CLIProxyAPI 格式的配置和已获授权的 Codex 登录文件。双击 `workbuddy-rs.exe` 或在 PowerShell 运行它，保持进程运行即可。发行包不包含账号、密钥、认证文件或会话数据库。
 
@@ -68,6 +68,21 @@ OpenAI SDK 的 base URL 取 `http://127.0.0.1:8318/v1`。先通过 [健康检查
 - 每个已验证的 WS 终态附一行 `timing`。时间从提交后开始，用单调时钟记录第一帧、response.created、首个正文、计时帧和终态。按[原生客户端的计时事件](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-api/src/endpoint/responses_websocket.rs#L1320-L1347)只提取白名单数值，未返回的字段保持缺失。计时不参与业务顺序判断，不等待额外帧。日志不写入服务端状态内容、鉴权头、提示、回复或工具参数。
 - Codex 路由支持内置 GPT 模型。通过公开模型 ID 选择额外的 [Chat 供应商](PROVIDERS_CN.md)。服务层级固定 default。当前公开接口包括健康检查、模型列表、Chat Completions 和桥接统计。模型列表不保证账号具有上游权限。
 
+## 消息兼容和断线排查
+
+2.0.4 的 Codex 路由会忽略消息级追踪、排队、用量和显示字段，例如 `traceId`、`queuePosition` 和 `messageId`，以及文本块上的 `annotations`。这些信息不会改变同一请求的历史摘要。客户端应继续传递稳定的会话和子代理请求头。消息里的 `agent` 字段不充当身份凭据。语义字段、工具调用 ID、参数和返回值仍严格校验。
+
+工具列表缺失或为空时，显式 `reasoning_effort=none` 映射为 `low`。这也会影响使用该参数的无工具普通对话。它常见于标题与摘要请求。非空工具列表和其他档位保留原值。该逻辑不改变服务层级，也不修改 `tool_choice=none` 的含义。
+
+| 日志信号 | 排查方向 |
+|---|---|
+| `invalid_chat_request` | 本机 422，检查语义字段和工具批次完整性 |
+| `upstream_response_failed` | 上游拒绝或中途失败。查看相邻的 `response_failure` 分类，如参数、上下文或限流 |
+| `websocket_closed_or_invalid` | 对照 `ws_read_failure` 的静态分类，如 TCP 重置、对端关闭、协议错误或容量限制 |
+| `invalid_response_frame` | 响应解析或终态校验失败，查看 `malformed_json`、`invalid_item`、`invalid_terminal` 等分类 |
+
+日志不记录原始错误消息、请求正文、用户标识或 WebSocket 关闭原因文本。断线后如果提交状态不明，桥接不会自动重放工具。应先确认外部操作是否完成。
+
 ## 首轮请求
 
 无工具 Astra 纯文本使用 Lite，显式 `tool_choice: auto` 与默认写法等价。`tool_choice: none` 继续禁止工具。实际工具清单由客户端决定，桥接不会自行添加函数或发送 generate=false 预热。见[单变量测试与首轮实测](FIRST_TURN_CN.md)。
@@ -99,7 +114,7 @@ $mock = "target/mock/release/workbuddy-rs.exe"
 python -B bench/trace_tools.py --rust-only --rust-mock $mock --rows 1800
 python -B bench/bench_compression.py $mock
 python -B bench/trace_first.py --rust-mock $mock
-python -B bench/guard_local.py --rust-mock $mock --expiry --reaper --dial --routing --idle --admission
+python -B bench/guard_local.py --rust-mock $mock --expiry --reaper --dial --routing --idle --admission --metadata
 python -B bench/recover_local.py --rust-mock $mock
 python -B bench/soak_local.py --rust-mock $mock --seconds 360 --sessions 12 --delay-ms 60 --pause-ms 50 --reorder-every 2
 python -B bench/stress_local.py --clients rust --rust-mock $mock --sessions 8 --turns 20 --payload-kib 1024
@@ -122,4 +137,4 @@ python -B bench/bench_three.py --native-timing --rust-pid <Rust进程号> --rust
 
 ## 跨版本检查
 
-将 2.0.2 和 2.0.3 分别编译为独立模拟程序。使用 `python -B bench/guard_local.py --rust-mock <2.0.3模拟程序> --previous-mock <2.0.2模拟程序> --idle --admission --routing --expiry --reaper --dial` 验证升级和回滚。两个进程轮流打开同一份临时防重库，不会操作生产收据。
+将 2.0.3 和 2.0.4 分别编译为独立模拟程序。使用 `python -B bench/guard_local.py --rust-mock <2.0.4模拟程序> --previous-mock <2.0.3模拟程序> --idle --admission --routing --expiry --reaper --dial` 验证升级和回滚。两个进程轮流打开同一份临时防重库，不会操作生产收据。

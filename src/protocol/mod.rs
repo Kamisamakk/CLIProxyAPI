@@ -7,11 +7,11 @@ mod tests;
 mod tools;
 
 use crate::history::{Summary, feed};
-pub(crate) use messages::canonical_calls;
 use messages::{
     assistant_items, batch_text, full_input, message_item, ordered_results, result_item,
     short_system,
 };
+pub(crate) use messages::{canonical_calls, strip_message_metadata};
 use options::request_options;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

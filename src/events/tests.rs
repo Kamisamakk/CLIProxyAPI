@@ -656,3 +656,15 @@ fn absent_parent_echo_and_full_rebuild_do_not_bypass_identity_checks() {
         );
     }
 }
+
+#[test]
+fn failure_labels_are_static_and_never_echo_provider_messages() {
+    let mut frame = json!({"type":"response.failed","response":{"error":{"code":"unsupported_value","message":"private payload"}}});
+    assert_eq!(super::failure_category(&frame), "parameter");
+    frame["response"]["error"]["code"] = json!("attacker controlled label");
+    assert_eq!(super::failure_category(&frame), "unclassified_upstream");
+    assert_eq!(
+        super::failure_category(&json!({"type":"response.completed"})),
+        "invalid_terminal"
+    );
+}

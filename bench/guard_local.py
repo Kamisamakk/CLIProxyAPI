@@ -359,6 +359,52 @@ def cross_version(previous, current, tmp, key):
         local.emit("cross_version", direction=label, passed=True, creates=1, retry_status=code)
 
 
+def metadata(client, mock):
+    lane, message = str(uuid.uuid4()), str(uuid.uuid4())
+    request = json.loads(body(marker(8), tool=True))
+    msg = request["messages"][0]
+    msg.update(agent="test", traceId="first", queuePosition=1, usage={"tokens": 0},
+               content=[dict(type="text", text=marker(8), annotations=[])])
+    status, answer = client.tool_turn(request, lane, message)
+    check(status == 200 and answer["choices"][0]["finish_reason"] == "tool_calls",
+          "metadata_rejected")
+    initial_socket, first = mock.observed[0]
+    check("traceId" not in json.dumps(first["input"]) and "annotations" not in json.dumps(first["input"]),
+          "metadata_forwarded")
+    msg.update(traceId="second", queuePosition=3)
+    msg["content"][0]["annotations"] = [{"type": "url_citation", "url": "https://example.com"}]
+    status, duplicate = client.tool_turn(request, lane, message)
+    check(status == 409 and duplicate["error"]["code"] == "tool_already_released"
+          and len(mock.observed) == 1, "metadata_replayed_tool")
+    assistant = dict(answer["choices"][0]["message"], traceId="event", isMeta=False)
+    request["messages"].extend([assistant, dict(role="tool", tool_call_id="call_guard",
+        content=[dict(type="text", text="answer", annotations=[])], messageId="tool", stepSeq=3)])
+    status, final = client.tool_turn(request, lane, message)
+    check(status == 200 and final["choices"][0]["message"]["content"] == "ack"
+          and len(mock.observed) == 2, "metadata_followup")
+    sock, second = mock.observed[1]
+    check(sock == initial_socket and second.get("previous_response_id") == "resp_guard"
+          and len(second["input"]) == 1 and second["input"][0]["call_id"] == "call_guard",
+          "metadata_lost_parent")
+    # An unsupported semantic field must still be rejected before submission.
+    request["messages"][0]["name"] = "not_supported"
+    status, _ = client.tool_turn(request, lane, str(uuid.uuid4()))
+    check(status == 422 and len(mock.observed) == 2, "semantic_field_dropped")
+    local.emit("metadata", passed=True, retry=409, parent=True, creates=2, invalid_semantics=422)
+
+
+def effort(client, mock):
+    for i, (tools, requested, actual) in enumerate([
+            (False, "none", "low"), (True, "none", "none"), (False, "max", "max")]):
+        request = json.loads(body(marker(i + 20), tool=tools))
+        request["reasoning_effort"] = requested
+        request["messages"][0].update(messageId="external", isMeta=True)
+        status, _ = client.tool_turn(request, str(uuid.uuid4()), str(uuid.uuid4()))
+        check(status == 200 and mock.observed[-1][1]["reasoning"]["effort"] == actual,
+              "wrong_effective_effort")
+    local.emit("effort", passed=True, cases=3)
+
+
 def reaper(client, mock):
     # The same user message spans the original tool call and the tool result.
     lane, message_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -644,6 +690,11 @@ def run(args):
                 routing(client, mock)
         if args.dial:
             dial_test(binary, tmp, key)
+        if args.metadata:
+            with fixture(binary, tmp, key, "reaper") as (client, mock):
+                metadata(client, mock)
+            with fixture(binary, tmp, key, "order") as (client, mock):
+                effort(client, mock)
         if args.reaper:
             with fixture(binary, tmp, key, "reaper") as (client, mock):
                 reaper(client, mock)
@@ -662,6 +713,7 @@ if __name__ == "__main__":
     parser.add_argument("--rust-mock", type=Path, required=True)
     parser.add_argument("--previous-mock", type=Path, help="test receipt compatibility in both directions")
     parser.add_argument("--expiry", action="store_true", help="include a 56-second standby expiry test")
+    parser.add_argument("--metadata", action="store_true", help="check WorkBuddy metadata and effort compatibility")
     parser.add_argument("--reaper", action="store_true", help="test a live parent across an idle sweep")
     parser.add_argument("--dial", action="store_true", help="compare delayed upgrades with and without preconnect")
     parser.add_argument("--routing", action="store_true", help="check routing headers and tool-turn isolation")

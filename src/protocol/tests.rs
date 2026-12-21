@@ -687,3 +687,54 @@ fn token_limit_aliases_share_only_identical_effective_settings() {
     r["max_tokens"] = json!(123);
     assert!(h.prepare(&r, "demo").is_err());
 }
+
+#[test]
+fn workbuddy_display_fields_do_not_change_receipts_or_parent_proofs() {
+    let mut original = request();
+    original["messages"][1]["content"] = json!([{"type":"text","text":"Check"}]);
+    let mut decorated = original.clone();
+    decorated["messages"][0]["agent"] = json!("test");
+    decorated["messages"][1]["queuePosition"] = json!(3);
+    decorated["messages"][1]["content"][0]["annotations"] = json!([{"type":"source"}]);
+    let mut h = History::default();
+    strip_message_metadata(decorated["messages"].as_array_mut().unwrap());
+    assert_eq!(decorated, original);
+    let p = h.prepare(&decorated, "lane").unwrap();
+    assert_eq!(p.wire["reasoning"]["context"], "all_turns");
+    let a = json!({"role":"assistant","content":"ok"});
+    h.commit(p, "resp_a", &a, None);
+    let mut retry = original.clone();
+    retry["messages"][1]["traceId"] = json!("different");
+    retry["messages"][1]["content"][0]["annotations"] = json!([]);
+    strip_message_metadata(retry["messages"].as_array_mut().unwrap());
+    assert_eq!(
+        Summary::new(&original["messages"], None, true).receipts,
+        Summary::new(&retry["messages"], None, true).receipts
+    );
+    retry["messages"].as_array_mut().unwrap().extend([
+        a,
+        json!({"role":"user","content":"again","usage":{"output_tokens":42}}),
+    ]);
+    strip_message_metadata(retry["messages"].as_array_mut().unwrap());
+    assert_eq!(h.prepare(&retry, "lane").unwrap().mode, "delta");
+    retry["messages"][1]["content"][0]["text"] = json!("changed");
+    assert_eq!(h.prepare(&retry, "lane").unwrap().mode, "full");
+}
+
+#[test]
+fn stripping_stops_at_message_fields_and_text_annotations() {
+    let mut items = json!([
+        {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"traceId\":1,\"annotations\":[]}"}}]},
+        {"role":"tool","tool_call_id":"a","content":"{\"usage\":5,\"agent\":1}"},
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.org/img","annotations":5}}]},
+        {"role":"user","name":"x","audio":{"data":"test"},"content":"hello"},
+        {"role":"assistant","content":"answer","refusal":"reason","function_call":{}}
+    ]);
+    let before = items.clone();
+    strip_message_metadata(items.as_array_mut().unwrap());
+    assert_eq!(items, before);
+    for message in &items.as_array().unwrap()[2..4] {
+        assert!(message_item(message).is_err());
+    }
+    assert!(assistant_items(&items[4], false).is_err());
+}

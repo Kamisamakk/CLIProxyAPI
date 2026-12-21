@@ -53,10 +53,9 @@ pub(super) fn request_options(request: &Value, cache_key: &str) -> Result<Value>
     ) {
         return Err("unsupported reasoning effort".into());
     }
-    // WorkBuddy's auxiliary title/summary requests (no tools) send "none",
-    // while every bridged Codex model is reasoning-only (low..max). Clamp only
-    // those tool-less auxiliary requests; a real chat message keeps the exact
-    // effort selected in the UI.
+    // WorkBuddy sends "none" for some tool-less title and summary requests.
+    // The wire format does not identify the originating UI operation, so this
+    // compatibility rule covers all tool-less requests with explicit "none".
     let effort = if effort == "none" && request["tools"].as_array().is_none_or(Vec::is_empty) {
         "low"
     } else {
@@ -141,12 +140,22 @@ mod tests {
     }
     #[test]
     fn clamps_none_only_for_tool_less_auxiliary_requests() {
-        assert_eq!(request_options(&base("none"), "k").unwrap()["reasoning"]["effort"], "low");
+        assert_eq!(
+            request_options(&base("none"), "k").unwrap()["reasoning"]["effort"],
+            "low"
+        );
         let mut with_tools = base("none");
-        with_tools["tools"] = json!([{"type":"function","function":{"name":"Read","parameters":{"type":"object"}}}]);
-        assert_eq!(request_options(&with_tools, "k").unwrap()["reasoning"]["effort"], "none");
+        with_tools["tools"] =
+            json!([{"type":"function","function":{"name":"Read","parameters":{"type":"object"}}}]);
+        assert_eq!(
+            request_options(&with_tools, "k").unwrap()["reasoning"]["effort"],
+            "none"
+        );
         for effort in ["low", "medium", "high", "xhigh", "max"] {
-            assert_eq!(request_options(&base(effort), "k").unwrap()["reasoning"]["effort"], effort);
+            assert_eq!(
+                request_options(&base(effort), "k").unwrap()["reasoning"]["effort"],
+                effort
+            );
         }
     }
 }

@@ -1,8 +1,14 @@
 # WorkBuddy Rust Bridge
 
-**2.0.3** · [First-turn results](FIRST_TURN_CN.md) · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](NETWORK_CN.md)
+**2.0.4** · [First-turn results](FIRST_TURN_CN.md) · [Follow-up latency breakdown](FOLLOWUP_CN.md) · [Windows x64](https://github.com/Kamisamakk/CLIProxyAPI/releases/latest) · [中文说明](README_CN.md) · [Provider setup](PROVIDERS_CN.md) · [Architecture](ARCHITECTURE_CN.md) · [Benchmark report](NETWORK_CN.md)
 
 One Rust process exposes Chat Completions on `127.0.0.1:8318`. The default Codex adapter keeps session-owned WebSockets and verified incremental context. Optional OpenAI-compatible endpoints use explicit model names and independent HTTP pools. WorkBuddy authorizes and executes tools.
+
+## WorkBuddy compatibility · 2.0.4
+
+The Codex route accepts WorkBuddy message metadata and display annotations on text blocks. These fields do not change the history proof or tool delivery key. An explicit reasoning effort of `none` becomes `low` when the tool list is absent or empty. Other efforts and the default service tier are unchanged.
+
+[Validation and disconnect diagnostics](USAGE_CN.md#消息兼容和断线排查) · [Loopback checks](bench/guard_local.py)
 
 ## First-turn study · 2.0.3
 

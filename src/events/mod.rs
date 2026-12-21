@@ -145,7 +145,10 @@ impl Events {
         if self.ended {
             return Err(ORDER);
         }
-        let value = parse(frame).inspect_err(|_| self.ended = true)?;
+        let value = parse(frame).inspect_err(|_| {
+            self.ended = true;
+            eprintln!("response_failure kind=malformed_json");
+        })?;
         self.push_value(&value)
     }
 
@@ -155,7 +158,12 @@ impl Events {
         if self.ended {
             return Err(ORDER);
         }
-        self.consume(event).inspect_err(|_| self.ended = true)
+        self.consume(event).inspect_err(|code| {
+            self.ended = true;
+            if matches!(*code, INVALID | "upstream_response_failed") {
+                eprintln!("response_failure kind={}", failure_category(event));
+            }
+        })
     }
 
     fn consume(&mut self, event: &Value) -> Checked<Step> {
@@ -247,5 +255,34 @@ impl Events {
             _ => self.observe_item(kind, event, &mut step)?,
         }
         Ok(step)
+    }
+}
+
+/// Only static categories are safe to publish to the local diagnostics log.
+fn failure_category(event: &Value) -> &'static str {
+    let code = [
+        &event["error"]["code"],
+        &event["response"]["error"]["code"],
+        &event["code"],
+    ]
+    .into_iter()
+    .find_map(Value::as_str);
+    match code {
+        Some("context_length_exceeded") => "context_limit",
+        Some("rate_limit_exceeded" | "usage_limit_reached") => "rate_limit",
+        Some(
+            "unsupported_value"
+            | "invalid_value"
+            | "unsupported_parameter"
+            | "invalid_request_error",
+        ) => "parameter",
+        Some("server_error" | "internal_server_error") => "server",
+        _ => match event["type"].as_str() {
+            Some("response.completed" | "response.done") => "invalid_terminal",
+            Some("response.output_item.added" | "response.output_item.done") => "invalid_item",
+            Some("response.cancelled" | "response.canceled") => "cancelled",
+            Some("error" | "response.failed") => "unclassified_upstream",
+            _ => "invalid_event",
+        },
     }
 }
